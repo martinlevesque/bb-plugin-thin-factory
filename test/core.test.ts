@@ -1,0 +1,753 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createCore } from "../core";
+import {
+  TASK_STATUSES,
+  type SkillOption,
+  type TaskStatus,
+  type ThinFactoryConfig,
+} from "../shared";
+import { TASKS_UNAVAILABLE_MESSAGE, type TasksProject, type TasksTask } from "../tasks";
+import { makeConfig, makeProject, makeStarter, makeTask } from "./fixtures";
+
+let hosts: FakePluginHost[] = [];
+
+afterEach(async () => {
+  for (const host of hosts) await host.harness.lifecycle.dispose();
+  hosts = [];
+});
+
+interface Control {
+  failSpawn: ((args: unknown) => Error | null) | null;
+  failAttach: boolean;
+  failListProjects: unknown;
+  failListAll: unknown;
+}
+
+async function setup(
+  options: {
+    config?: ThinFactoryConfig;
+    projects?: TasksProject[];
+    tasks?: TasksTask[];
+  } = {},
+) {
+  const projects = options.projects ? [...options.projects] : [makeProject()];
+  let taskList = options.tasks ? [...options.tasks] : [];
+  const attachCalls: Array<{ taskId: string; threadId: string }> = [];
+  const createInputs: Array<Record<string, unknown>> = [];
+  const updateInputs: Array<Record<string, unknown>> = [];
+  const spawnCalls: Array<Record<string, unknown>> = [];
+  const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
+  const control: Control = {
+    failSpawn: null,
+    failAttach: false,
+    failListProjects: null,
+    failListAll: null,
+  };
+
+  const host = createFakePluginHost({
+    pluginId: "thin-factory",
+    sdk: {
+      plugins: {
+        callRpc: async (args) => {
+          const input = (args.input ?? {}) as Record<string, unknown>;
+          rpcCalls.push({ method: args.method, input });
+          if (args.method === "listProjects") {
+            if (control.failListProjects !== null) throw control.failListProjects;
+            return { projects };
+          }
+          if (args.method === "listAllTasks") {
+            if (control.failListAll !== null) throw control.failListAll;
+            const projectId = input.projectId;
+            return {
+              tasks:
+                projectId === undefined
+                  ? taskList
+                  : taskList.filter((task) => task.projectId === projectId),
+            };
+          }
+          if (args.method === "getTask") {
+            return { task: taskList.find((task) => task.id === input.taskId) ?? null };
+          }
+          if (args.method === "createTask") {
+            createInputs.push(input);
+            const project = projects.find((entry) => entry.id === input.projectId);
+            if (project === undefined) {
+              return {
+                ok: false,
+                error: { code: "project_not_found", message: "Project not found" },
+              };
+            }
+            const number = project.nextTaskNumber;
+            project.nextTaskNumber += 1;
+            const stamp = `2026-01-01T00:00:${String(number).padStart(2, "0")}.000Z`;
+            const task = makeTask({
+              id: `task_${number}`,
+              projectId: project.id,
+              number,
+              key: `${project.prefix}-${number}`,
+              title: String(input.title),
+              description: String(input.description ?? ""),
+              status: input.status as TaskStatus,
+              position: number,
+              createdAt: stamp,
+              updatedAt: stamp,
+            });
+            taskList.push(task);
+            return { ok: true, task };
+          }
+          if (args.method === "updateTask") {
+            updateInputs.push(input);
+            const existing = taskList.find((task) => task.id === input.taskId);
+            if (existing === undefined) {
+              return {
+                ok: false,
+                error: { code: "task_not_found", message: "Task not found" },
+              };
+            }
+            const updated: TasksTask = {
+              ...existing,
+              status: input.status as TaskStatus,
+              updatedAt: "2026-01-02T00:00:00.000Z",
+            };
+            taskList = taskList.map((task) => (task.id === updated.id ? updated : task));
+            return { ok: true, task: updated };
+          }
+          if (args.method === "taskThreadsAttach") {
+            if (control.failAttach) throw new Error("attach failed");
+            attachCalls.push({
+              taskId: String(input.taskId),
+              threadId: String(input.threadId),
+            });
+            return { threadId: String(input.threadId) };
+          }
+          throw new Error(`unexpected tasks rpc method: ${args.method}`);
+        },
+      },
+      threads: {
+        spawn: async (args) => {
+          spawnCalls.push(args as unknown as Record<string, unknown>);
+          const failure = control.failSpawn?.(args);
+          if (failure) throw failure;
+          return { id: `thr_${spawnCalls.length}` };
+        },
+      },
+    },
+  });
+  hosts.push(host);
+  const core = createCore(host.bb);
+  if (options.config !== undefined) await core.saveConfig(options.config);
+
+  return {
+    host,
+    core,
+    control,
+    projects,
+    attachCalls,
+    createInputs,
+    updateInputs,
+    spawnCalls,
+    rpcCalls,
+    get tasks() {
+      return taskList;
+    },
+    pushTask(task: TasksTask) {
+      taskList.push(task);
+    },
+    setTaskStatus(taskId: string, status: TaskStatus) {
+      taskList = taskList.map((task) => (task.id === taskId ? { ...task, status } : task));
+    },
+  };
+}
+
+describe("reconcile", () => {
+  it("seeds the baseline without spawning, then starts enabled starters for a new task", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [
+            makeStarter({ id: "s1", name: "Plan it" }),
+            makeStarter({ id: "s2", name: "Build it", prompt: { text: "Build it", mentions: [] } }),
+          ],
+        },
+      }),
+      tasks: [makeTask({ id: "t1", status: "todo" })],
+    });
+
+    const first = await ctx.core.reconcile();
+    expect(first).toEqual({ seeded: true, transitions: 0, runs: [] });
+    expect(ctx.spawnCalls).toHaveLength(0);
+
+    const unchanged = await ctx.core.reconcile();
+    expect(unchanged).toEqual({ seeded: false, transitions: 0, runs: [] });
+    expect(ctx.spawnCalls).toHaveLength(0);
+
+    const newTask = makeTask({
+      id: "t2",
+      number: 2,
+      key: "TFT-2",
+      title: "New work",
+      description: "Do it",
+      status: "todo",
+      position: 2,
+    });
+    ctx.pushTask(newTask);
+    const third = await ctx.core.reconcile();
+    expect(third.seeded).toBe(false);
+    expect(third.transitions).toBe(1);
+    expect(third.runs.map((run) => [run.state, run.threadId, run.starterId])).toEqual([
+      ["started", "thr_1", "s1"],
+      ["started", "thr_2", "s2"],
+    ]);
+    expect(ctx.spawnCalls).toHaveLength(2);
+
+    const spawnArgs = ctx.spawnCalls[0]!;
+    expect(spawnArgs).toMatchObject({
+      projectId: "proj_1",
+      environment: { type: "project-default" },
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+      permissionMode: "auto",
+      title: "TFT-2 · Plan it",
+    });
+    const input = spawnArgs.input as Array<{
+      type: string;
+      text: string;
+      mentions: Array<Record<string, unknown>>;
+    }>;
+    expect(input).toHaveLength(2);
+    expect(input[0]).toEqual({
+      type: "text",
+      text: "/plan-the-work do the work",
+      mentions: [
+        {
+          start: 0,
+          end: "/plan-the-work".length,
+          resource: {
+            kind: "command",
+            source: "skill",
+            trigger: "/",
+            name: "plan-the-work",
+            origin: "project",
+            label: "plan-the-work",
+            argumentHint: null,
+          },
+        },
+      ],
+    });
+    expect(input[1]!.text).toContain("Task TFT-2 — New work");
+    expect(input[1]!.text).toContain("Do it");
+    expect(input[1]!.text).toContain("bb tasks show TFT-2");
+    expect(input[1]!.text).toContain("bb tasks comment TFT-2");
+    expect(input[1]!.text).toContain("bb tasks update TFT-2 --status");
+    expect(ctx.attachCalls).toEqual([
+      { taskId: "t2", threadId: "thr_1" },
+      { taskId: "t2", threadId: "thr_2" },
+    ]);
+
+    const fourth = await ctx.core.reconcile();
+    expect(fourth).toMatchObject({ transitions: 0, runs: [] });
+    expect(ctx.spawnCalls).toHaveLength(2);
+    expect(
+      ctx.host.harness.inspection.realtimeSignals.filter(
+        (signal) => signal.channel === "board-changed",
+      ).length,
+    ).toBeGreaterThan(0);
+  });
+
+  it("spawns on status changes only for enabled statuses and skips unlinked projects", async () => {
+    const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo", "in_progress", "done"],
+        starters: {
+          todo: [makeStarter({ id: "s_todo" })],
+          in_progress: [makeStarter({ id: "s_ip" })],
+          in_review: [makeStarter({ id: "s_review" })],
+          done: [makeStarter({ id: "s_done" })],
+        },
+      }),
+      projects: [makeProject(), unlinked],
+      tasks: [makeTask({ id: "t1", status: "todo" })],
+    });
+    await ctx.core.reconcile();
+    expect(ctx.spawnCalls).toHaveLength(0);
+
+    ctx.pushTask(makeTask({ id: "t2", projectId: "tp_2", key: "UNL-1", status: "todo" }));
+    ctx.setTaskStatus("t1", "in_review");
+    const disabledTransition = await ctx.core.reconcile();
+    expect(disabledTransition.transitions).toBe(2);
+    expect(disabledTransition.runs).toHaveLength(0);
+    expect(ctx.spawnCalls).toHaveLength(0);
+
+    ctx.setTaskStatus("t1", "in_progress");
+    const enabledTransition = await ctx.core.reconcile();
+    expect(enabledTransition.runs.map((run) => run.starterId)).toEqual(["s_ip"]);
+
+    ctx.setTaskStatus("t1", "in_progress");
+    const unchangedStatus = await ctx.core.reconcile();
+    expect(unchangedStatus.runs).toEqual([]);
+
+    ctx.setTaskStatus("t1", "done");
+    const doneTransition = await ctx.core.reconcile();
+    expect(doneTransition.runs.map((run) => run.starterId)).toEqual(["s_done"]);
+    expect(ctx.spawnCalls.map((call) => call.title)).toEqual([
+      "TFT-1 · Plan it",
+      "TFT-1 · Plan it",
+    ]);
+  });
+});
+
+describe("quickAdd", () => {
+  it("creates a task with checked starters only and does not double-spawn on reconcile", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [
+            makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan it", mentions: [] } }),
+            makeStarter({ id: "s2", name: "Build", prompt: { text: "Build it", mentions: [] } }),
+          ],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+
+    const result = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Fix the checkout bug\nMore detail here",
+      status: "todo",
+      starterIds: ["s2"],
+    });
+    expect(ctx.createInputs).toEqual([
+      {
+        projectId: "tp_1",
+        title: "Fix the checkout bug",
+        description: "Fix the checkout bug\nMore detail here",
+        status: "todo",
+      },
+    ]);
+    expect(result.runs.map((run) => [run.starterId, run.state, run.threadId])).toEqual([
+      ["s2", "started", "thr_1"],
+    ]);
+    expect(ctx.spawnCalls).toHaveLength(1);
+    expect(ctx.spawnCalls[0]).toMatchObject({ title: "TFT-1 · Build" });
+
+    const after = await ctx.core.reconcile();
+    expect(after).toMatchObject({ transitions: 0, runs: [] });
+    expect(ctx.spawnCalls).toHaveLength(1);
+    expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
+  });
+
+  it("rejects disabled statuses, unknown starters, and unlinked starter projects", async () => {
+    const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo"],
+        starters: {
+          todo: [makeStarter({ id: "s1" })],
+          canceled: [makeStarter({ id: "s_canceled" })],
+        },
+      }),
+      projects: [makeProject(), unlinked],
+    });
+
+    await expect(
+      ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "canceled",
+        starterIds: [],
+      }),
+    ).rejects.toThrow("not enabled");
+
+    await expect(
+      ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "todo",
+        starterIds: ["missing"],
+      }),
+    ).rejects.toThrow("no longer configured");
+
+    await expect(
+      ctx.core.quickAdd({
+        projectId: "tp_2",
+        prompt: "Do work",
+        status: "todo",
+        starterIds: ["s1"],
+      }),
+    ).rejects.toThrow("Link this Tasks project to a BB project");
+
+    expect(ctx.createInputs).toHaveLength(0);
+  });
+
+  it("still creates a task for an unlinked project with no starters selected", async () => {
+    const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
+    const ctx = await setup({ projects: [unlinked] });
+    const result = await ctx.core.quickAdd({
+      projectId: "tp_2",
+      prompt: "Write docs",
+      status: "backlog",
+      starterIds: [],
+    });
+    expect(result.task).toMatchObject({ key: "UNL-1", status: "backlog" });
+    expect(result.runs).toEqual([]);
+    expect(ctx.spawnCalls).toHaveLength(0);
+  });
+
+  it("records spawn failures per starter and treats attach failures as non-fatal", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [
+            makeStarter({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } }),
+            makeStarter({ id: "s2", name: "Broken", prompt: { text: "Broken", mentions: [] } }),
+          ],
+        },
+      }),
+    });
+    ctx.control.failSpawn = (args) =>
+      String((args as { title?: string }).title).includes("Broken")
+        ? new Error("provider unavailable")
+        : null;
+    const result = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Do work",
+      status: "todo",
+      starterIds: ["s1", "s2"],
+    });
+    expect(result.runs.map((run) => [run.starterName, run.state, run.threadId, run.error])).toEqual([
+      ["Good", "started", "thr_1", null],
+      ["Broken", "failed", null, "provider unavailable"],
+    ]);
+    expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
+
+    const ctx2 = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [makeStarter({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } })],
+        },
+      }),
+    });
+    ctx2.control.failAttach = true;
+    const attached = await ctx2.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Do work",
+      status: "todo",
+      starterIds: ["s1"],
+    });
+    expect(attached.runs).toMatchObject([{ state: "started", threadId: "thr_1", error: null }]);
+    expect(
+      ctx2.host.harness.inspection.logEntries.some(
+        (entry) => entry.level === "warn" && entry.message.includes("could not attach"),
+      ),
+    ).toBe(true);
+  });
+
+  it("serializes with reconcile so concurrent work does not double-spawn", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+    const [result, reconciled] = await Promise.all([
+      ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "todo",
+        starterIds: ["s1"],
+      }),
+      ctx.core.reconcile(),
+    ]);
+    expect(result.runs).toHaveLength(1);
+    expect(reconciled.runs).toEqual([]);
+    expect(ctx.spawnCalls).toHaveLength(1);
+  });
+});
+
+describe("moveTask", () => {
+  it("moves via Tasks, starts enabled starters once, and skips disabled or unlinked targets", async () => {
+    const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo", "in_progress", "done"],
+        starters: {
+          in_progress: [makeStarter({ id: "s_ip" })],
+          canceled: [makeStarter({ id: "s_canceled" })],
+        },
+      }),
+      projects: [makeProject(), unlinked],
+      tasks: [
+        makeTask({ id: "t1", status: "todo" }),
+        makeTask({ id: "t2", projectId: "tp_2", key: "UNL-1", status: "todo" }),
+      ],
+    });
+    await ctx.core.reconcile();
+
+    const moved = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+    expect(ctx.updateInputs).toEqual([
+      { taskId: "t1", status: "in_progress", authorName: "Thin Factory" },
+    ]);
+    expect(moved.task).toMatchObject({ id: "t1", status: "in_progress" });
+    expect(moved.runs.map((run) => [run.starterId, run.state])).toEqual([["s_ip", "started"]]);
+    expect(ctx.spawnCalls).toHaveLength(1);
+
+    const same = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+    expect(same.runs).toEqual([]);
+    expect(ctx.updateInputs).toHaveLength(1);
+    expect(ctx.spawnCalls).toHaveLength(1);
+
+    const disabled = await ctx.core.moveTask({ taskId: "t1", status: "canceled" });
+    expect(disabled.task.status).toBe("canceled");
+    expect(disabled.runs).toEqual([]);
+    expect(ctx.updateInputs).toHaveLength(2);
+    expect(ctx.spawnCalls).toHaveLength(1);
+
+    const unlinkedMove = await ctx.core.moveTask({ taskId: "t2", status: "in_progress" });
+    expect(unlinkedMove.task.status).toBe("in_progress");
+    expect(unlinkedMove.runs).toEqual([]);
+    expect(ctx.spawnCalls).toHaveLength(1);
+  });
+
+  it("rejects an unknown task", async () => {
+    const ctx = await setup();
+    await expect(ctx.core.moveTask({ taskId: "missing", status: "done" })).rejects.toThrow(
+      "Task not found",
+    );
+  });
+});
+
+describe("config", () => {
+  it("starts with all statuses enabled and persists validated config", async () => {
+    const ctx = await setup();
+    const initial = await ctx.core.getConfig();
+    expect(initial.enabledStatuses).toEqual([...TASK_STATUSES]);
+    expect(initial.starters.todo).toEqual([]);
+    expect(initial.defaults).toMatchObject({ providerId: "", model: "", permissionMode: "auto" });
+
+    const config = makeConfig({
+      enabledStatuses: ["todo", "done"],
+      starters: { todo: [makeStarter({ id: "s1" })] },
+    });
+    await ctx.core.saveConfig(config);
+    const reloaded = createCore(ctx.host.bb);
+    expect(await reloaded.getConfig()).toEqual(config);
+    expect(
+      ctx.host.harness.inspection.realtimeSignals.some(
+        (signal) => signal.channel === "config-changed",
+      ),
+    ).toBe(true);
+  });
+
+  it("validates enabled statuses, starter prompts, mentions, and defaults", async () => {
+    const ctx = await setup();
+
+    await expect(
+      ctx.core.saveConfig(makeConfig({ enabledStatuses: [] })),
+    ).rejects.toThrow(/Enable at least one status/);
+
+    await expect(
+      ctx.core.saveConfig(
+        makeConfig({
+          enabledStatuses: ["todo", "todo"],
+        }),
+      ),
+    ).rejects.toThrow(/only be enabled once/);
+
+    await expect(
+      ctx.core.saveConfig(
+        makeConfig({
+          starters: {
+            backlog: [
+              makeStarter({
+                id: "s1",
+                prompt: { text: "   ", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      ),
+    ).rejects.toThrow(/Starter prompt cannot be empty/);
+
+    await expect(
+      ctx.core.saveConfig(
+        makeConfig({
+          starters: {
+            backlog: [
+              makeStarter({
+                id: "s1",
+                prompt: {
+                  text: "do /plan-the-work",
+                  mentions: [
+                    {
+                      start: 0,
+                      end: "/plan-the-work".length,
+                      resource: {
+                        kind: "command",
+                        source: "skill",
+                        trigger: "/",
+                        name: "plan-the-work",
+                        origin: "project",
+                        label: "plan-the-work",
+                        argumentHint: null,
+                      },
+                    },
+                  ],
+                },
+              }),
+            ],
+          },
+        }),
+      ),
+    ).rejects.toThrow(/must match/);
+
+    await expect(
+      ctx.core.saveConfig(
+        makeConfig({
+          defaults: { providerId: "", model: "" },
+          starters: { backlog: [makeStarter({ id: "s1" })] },
+        }),
+      ),
+    ).rejects.toThrow(/Choose a default provider and model/);
+
+    await expect(
+      ctx.core.saveConfig(
+        makeConfig({
+          enabledStatuses: ["todo"],
+          defaults: { providerId: "", model: "" },
+          starters: {
+            done: [
+              makeStarter({
+                id: "hidden",
+                prompt: { text: "", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      ),
+    ).resolves.toMatchObject({ enabledStatuses: ["todo"] });
+  });
+});
+
+describe("watcher", () => {
+  it("runs an initial reconcile and stops cleanly when aborted", async () => {
+    const ctx = await setup({
+      tasks: [makeTask({ id: "t1", status: "todo" })],
+    });
+    const controller = new AbortController();
+    const done = ctx.core.startWatcher(controller.signal);
+    await ctx.core.getBoard({ projectId: null });
+    expect(ctx.rpcCalls.filter((call) => call.method === "listAllTasks")).toHaveLength(2);
+    expect(ctx.spawnCalls).toHaveLength(0);
+    controller.abort();
+    await expect(done).resolves.toBeUndefined();
+  });
+});
+
+describe("getBoard", () => {
+  it("selects the matching linked project and includes task runs", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+        },
+      }),
+      projects: [
+        makeProject({ id: "tp_0", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null }),
+        makeProject({ id: "tp_2", name: "Other", prefix: "OTH", linkedBbProjectId: "proj_2" }),
+        makeProject({ id: "tp_1", name: "Thin Tracker", prefix: "TFT", linkedBbProjectId: "proj_ctx" }),
+      ],
+    });
+    await ctx.core.reconcile();
+    const added = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Do work",
+      status: "todo",
+      starterIds: ["s1"],
+    });
+
+    const preferred = await ctx.core.getBoard({
+      projectId: null,
+      preferredBbProjectId: "proj_ctx",
+    });
+    expect(preferred.selectedProjectId).toBe("tp_1");
+    expect(preferred.projects).toHaveLength(3);
+    expect(preferred.tasks).toHaveLength(1);
+    expect(preferred.tasks[0]).toMatchObject({
+      id: added.task.id,
+      key: "TFT-1",
+      status: "todo",
+      runs: [{ starterId: "s1", state: "started", threadId: "thr_1" }],
+    });
+
+    const fallback = await ctx.core.getBoard({ projectId: null });
+    expect(fallback.selectedProjectId).toBe("tp_2");
+
+    const explicit = await ctx.core.getBoard({ projectId: "tp_0" });
+    expect(explicit.selectedProjectId).toBe("tp_0");
+    expect(explicit.tasks).toEqual([]);
+
+    await expect(ctx.core.getBoard({ projectId: "missing" })).rejects.toThrow(
+      "Tasks project not found",
+    );
+  });
+
+  it("translates an unavailable Tasks plugin into a clear error", async () => {
+    const ctx = await setup();
+    ctx.control.failListProjects = Object.assign(new Error("Plugin tasks is not running"), {
+      code: "plugin_not_running",
+    });
+    await expect(ctx.core.getBoard({ projectId: null })).rejects.toThrow(
+      TASKS_UNAVAILABLE_MESSAGE,
+    );
+  });
+});
+
+describe("listSkills", () => {
+  it("uses a linked project, maps scopes, dedupes, and sorts skills", async () => {
+    const ctx = await setup();
+    const rawSkills = [
+      { name: "zeta", description: null, scope: "provider-project" },
+      { name: "alpha", description: "A", scope: "bb-user" },
+      { name: "alpha", description: "duplicate", scope: "bb-user" },
+      { name: "beta", description: "B", scope: "shared-user" },
+      { name: "gamma", description: "G", scope: "plugin" },
+      { name: "shared", description: null, scope: "shared-project" },
+    ];
+    let skillCall: unknown;
+    ctx.host.harness.sdk.stub("skills.list", async (args) => {
+      skillCall = args;
+      return { skills: rawSkills };
+    });
+    const result = await ctx.core.listSkills();
+    expect(skillCall).toEqual({ projectId: "proj_1", environmentId: null });
+    expect(result.skills).toEqual<SkillOption[]>([
+      { name: "alpha", description: "A", origin: "user" },
+      { name: "beta", description: "B", origin: "user" },
+      { name: "gamma", description: "G", origin: "user" },
+      { name: "shared", description: null, origin: "project" },
+      { name: "zeta", description: null, origin: "project" },
+    ]);
+  });
+
+  it("falls back to the personal BB project when Tasks is unavailable or unlinked", async () => {
+    const ctx = await setup({ projects: [makeProject({ linkedBbProjectId: null })] });
+    let skillCall: unknown;
+    ctx.host.harness.sdk.stub("projects.list", async () => [
+      { id: "proj_other", kind: "standard" },
+      { id: "proj_personal", kind: "personal" },
+    ]);
+    ctx.host.harness.sdk.stub("skills.list", async (args) => {
+      skillCall = args;
+      return { skills: [] };
+    });
+    const result = await ctx.core.listSkills();
+    expect(result).toEqual({ skills: [] });
+    expect(skillCall).toEqual({ projectId: "proj_personal", environmentId: null });
+  });
+});

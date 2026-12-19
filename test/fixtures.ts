@@ -1,0 +1,111 @@
+import {
+  TASK_STATUSES,
+  type PromptDraft,
+  type PromptMention,
+  type SkillOption,
+  type Starter,
+  type TaskStatus,
+  type ThinFactoryConfig,
+  type ThreadDefaults,
+} from "../shared";
+import type { TasksProject, TasksTask } from "../tasks";
+
+export function makeProject(overrides: Partial<TasksProject> = {}): TasksProject {
+  return {
+    id: "tp_1",
+    name: "Thin Tracker",
+    prefix: "TFT",
+    linkedBbProjectId: "proj_1",
+    color: "violet",
+    folderId: null,
+    nextTaskNumber: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+export function makeTask(overrides: Partial<TasksTask> = {}): TasksTask {
+  return {
+    id: "task_1",
+    projectId: "tp_1",
+    number: 1,
+    key: "TFT-1",
+    title: "Fix login",
+    description: "Reproduce and fix it.",
+    status: "todo",
+    priority: "none",
+    dueDate: null,
+    parentTaskId: null,
+    position: 1,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    labelIds: [],
+    ...overrides,
+  };
+}
+
+export function makeSkillMention(
+  name: string,
+  origin: "builtin" | "project" | "user" = "project",
+): PromptDraft {
+  const token = `/${name}`;
+  const mention: PromptMention = {
+    start: 0,
+    end: token.length,
+    resource: {
+      kind: "command",
+      source: "skill",
+      trigger: "/",
+      name,
+      origin,
+      label: name,
+      argumentHint: null,
+    },
+  };
+  return { text: `${token} do the work`, mentions: [mention] };
+}
+
+export function makeStarter(overrides: Partial<Starter> & { id: string }): Starter {
+  return {
+    name: "Plan it",
+    prompt: makeSkillMention("plan-the-work"),
+    ...overrides,
+  };
+}
+
+export function makeConfig(
+  overrides: {
+    defaults?: Partial<ThreadDefaults>;
+    enabledStatuses?: TaskStatus[];
+    starters?: Partial<Record<TaskStatus, Starter[]>>;
+  } = {},
+): ThinFactoryConfig {
+  return {
+    defaults: {
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+      permissionMode: "auto",
+      ...overrides.defaults,
+    },
+    enabledStatuses: overrides.enabledStatuses ?? [...TASK_STATUSES],
+    starters: {
+      backlog: [],
+      todo: [],
+      in_progress: [],
+      in_review: [],
+      done: [],
+      canceled: [],
+      ...overrides.starters,
+    },
+  };
+}
+
+export function makeSkill(
+  name: string,
+  origin: SkillOption["origin"] = "project",
+  description: string | null = null,
+): SkillOption {
+  return { name, origin, description };
+}
