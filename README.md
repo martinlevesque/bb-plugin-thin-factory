@@ -1,0 +1,1 @@
+# bb-plugin-thin-factory
