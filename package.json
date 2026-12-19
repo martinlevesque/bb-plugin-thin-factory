@@ -1,0 +1,43 @@
+{
+  "name": "bb-plugin-thin-factory",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Thin Factory",
+    "description": "A minimalist, productive software factory for BB.",
+    "branding": {
+      "icon": "./assets/robot-factory.svg",
+      "experimental_icons": {
+        "robot-factory": "./assets/robot-factory.svg"
+      }
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.3.0",
+    "better-sqlite3": "^13.2.0",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.27",
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  }
+}
