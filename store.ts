@@ -35,6 +35,14 @@ const MIGRATIONS = [
     value TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS runs_task_idx ON runs(task_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS task_status_entries (
+    task_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    entered_at INTEGER NOT NULL,
+    PRIMARY KEY (task_id, status)
+  )`,
+  `INSERT OR IGNORE INTO task_status_entries (task_id, status, entered_at)
+    SELECT task_id, status, updated_at FROM task_state`,
 ];
 
 interface RunRow {
@@ -67,6 +75,7 @@ export interface TaskStore {
   setSignature(signature: string): void;
   insertRun(run: BoardRun): void;
   listRuns(): BoardRun[];
+  recordStatusEntry(taskId: string, status: TaskStatus, now: number): boolean;
 }
 
 function createStore(db: Db): TaskStore {
@@ -179,6 +188,14 @@ function createStore(db: Db): TaskStore {
         error: row.error,
         createdAt: row.created_at,
       }));
+    },
+    recordStatusEntry(taskId, status, now) {
+      const result = db
+        .prepare(
+          "INSERT OR IGNORE INTO task_status_entries (task_id, status, entered_at) VALUES (?, ?, ?)",
+        )
+        .run(taskId, status, now);
+      return result.changes > 0;
     },
   };
 }

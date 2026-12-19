@@ -160,6 +160,9 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
       if (!seeded) {
         store.replaceTaskStates(stateRows, timestamp);
+        for (const task of taskList) {
+          store.recordStatusEntry(task.id, task.status, timestamp);
+        }
         store.markSeeded();
         store.setSignature(signature);
         bb.realtime.publish("board-changed", { reason: "tasks" });
@@ -178,6 +181,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const defaultsReady = isDefaultsReady(config.defaults);
 
       for (const task of transitions) {
+        const firstEntry = store.recordStatusEntry(task.id, task.status, timestamp);
         if (!enabled.has(task.status)) continue;
         const starters = config.starters[task.status];
         if (starters.length === 0 || !defaultsReady) continue;
@@ -185,6 +189,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         const linkedBbProjectId = project?.linkedBbProjectId ?? null;
         if (linkedBbProjectId === null) continue;
         for (const starter of starters) {
+          if (starter.firstEntryOnly && !firstEntry) continue;
           runs.push(
             await spawnStarter({
               bb,
@@ -251,6 +256,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         status: input.status,
       });
       store.upsertTaskState(task, now());
+      store.recordStatusEntry(task.id, task.status, now());
 
       const runs: BoardRun[] = [];
       if (selected.length > 0 && linkedBbProjectId !== null) {
@@ -288,7 +294,9 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         status: input.status,
         authorName: "Thin Factory",
       });
-      store.upsertTaskState(updated, now());
+      const entryTimestamp = now();
+      store.upsertTaskState(updated, entryTimestamp);
+      const firstEntry = store.recordStatusEntry(updated.id, updated.status, entryTimestamp);
 
       const runs: BoardRun[] = [];
       const starters = config.starters[input.status];
@@ -302,6 +310,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         const linkedBbProjectId = project?.linkedBbProjectId ?? null;
         if (linkedBbProjectId !== null) {
           for (const starter of starters) {
+            if (starter.firstEntryOnly && !firstEntry) continue;
             runs.push(
               await spawnStarter({
                 bb,

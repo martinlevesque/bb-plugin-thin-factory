@@ -82,6 +82,7 @@ const starterSchema = z
     id: z.string().min(1).max(200),
     name: z.string().max(120),
     prompt: promptDraftSchema,
+    firstEntryOnly: z.boolean().default(true),
   })
   .strict();
 

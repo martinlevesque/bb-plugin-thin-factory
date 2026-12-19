@@ -54,6 +54,7 @@ export interface Starter {
   id: string;
   name: string;
   prompt: PromptDraft;
+  firstEntryOnly: boolean;
 }
 
 export interface ThreadDefaults {

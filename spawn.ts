@@ -13,10 +13,10 @@ export function buildTaskContext(
   if (description !== "") parts.push(description);
   parts.push(
     [
-      "Use the Tasks plugin to keep this task up to date:",
+      "Use the Tasks plugin for task context and progress notes:",
       `- \`bb tasks show ${task.key}\` reads its full details and comments.`,
       `- \`bb tasks comment ${task.key} --body "..."\` leaves progress notes or questions.`,
-      `- \`bb tasks update ${task.key} --status <backlog|todo|in_progress|in_review|done|canceled>\` moves it as work progresses.`,
+      "- Do not change the task's status; leave it in its current status.",
     ].join("\n"),
   );
   return parts.join("\n\n");

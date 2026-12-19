@@ -241,7 +241,8 @@ describe("reconcile", () => {
     expect(input[1]!.text).toContain("Do it");
     expect(input[1]!.text).toContain("bb tasks show TFT-2");
     expect(input[1]!.text).toContain("bb tasks comment TFT-2");
-    expect(input[1]!.text).toContain("bb tasks update TFT-2 --status");
+    expect(input[1]!.text).not.toContain("bb tasks update TFT-2 --status");
+    expect(input[1]!.text).toContain("Do not change the task's status");
     expect(ctx.attachCalls).toEqual([
       { taskId: "t2", threadId: "thr_1" },
       { taskId: "t2", threadId: "thr_2" },
@@ -298,6 +299,74 @@ describe("reconcile", () => {
       "TFT-1 · Plan it",
     ]);
   });
+
+  it("only starts first-entry-only starters on the first entry into a status", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        starters: {
+          todo: [
+            makeStarter({
+              id: "once",
+              name: "Once",
+              prompt: { text: "Once", mentions: [] },
+              firstEntryOnly: true,
+            }),
+            makeStarter({
+              id: "always",
+              name: "Always",
+              prompt: { text: "Always", mentions: [] },
+              firstEntryOnly: false,
+            }),
+          ],
+        },
+      }),
+      tasks: [makeTask({ id: "t1", status: "backlog" })],
+    });
+    await ctx.core.reconcile();
+
+    ctx.setTaskStatus("t1", "todo");
+    const first = await ctx.core.reconcile();
+    expect(first.runs.map((run) => run.starterId)).toEqual(["once", "always"]);
+
+    ctx.setTaskStatus("t1", "backlog");
+    await ctx.core.reconcile();
+    ctx.setTaskStatus("t1", "todo");
+    const second = await ctx.core.reconcile();
+    expect(second.runs.map((run) => run.starterId)).toEqual(["always"]);
+    expect(ctx.spawnCalls).toHaveLength(3);
+  });
+
+  it("records a status entry even when no starter could run", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog"],
+        starters: {
+          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        },
+      }),
+      tasks: [makeTask({ id: "t1", status: "backlog" })],
+    });
+    await ctx.core.reconcile();
+
+    ctx.setTaskStatus("t1", "todo");
+    const disabled = await ctx.core.reconcile();
+    expect(disabled.runs).toEqual([]);
+
+    await ctx.core.saveConfig(
+      makeConfig({
+        enabledStatuses: ["backlog", "todo"],
+        starters: {
+          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        },
+      }),
+    );
+    ctx.setTaskStatus("t1", "backlog");
+    await ctx.core.reconcile();
+    ctx.setTaskStatus("t1", "todo");
+    const reentry = await ctx.core.reconcile();
+    expect(reentry.runs).toEqual([]);
+    expect(ctx.spawnCalls).toHaveLength(0);
+  });
 });
 
 describe("quickAdd", () => {
@@ -338,6 +407,31 @@ describe("quickAdd", () => {
     expect(after).toMatchObject({ transitions: 0, runs: [] });
     expect(ctx.spawnCalls).toHaveLength(1);
     expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
+  });
+
+  it("counts quick-add as the task's first entry into its initial status", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo"],
+        starters: {
+          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+
+    const created = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Do work",
+      status: "todo",
+      starterIds: ["once"],
+    });
+    expect(created.runs.map((run) => run.starterId)).toEqual(["once"]);
+
+    await ctx.core.moveTask({ taskId: created.task.id, status: "backlog" });
+    const back = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
+    expect(back.runs).toEqual([]);
+    expect(ctx.spawnCalls).toHaveLength(1);
   });
 
   it("rejects disabled statuses, unknown starters, and unlinked starter projects", async () => {
@@ -520,6 +614,40 @@ describe("moveTask", () => {
       "Task not found",
     );
   });
+
+  it("respects first-entry-only starters when moving tasks", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo", "in_progress"],
+        starters: {
+          in_progress: [
+            makeStarter({
+              id: "once",
+              name: "Once",
+              prompt: { text: "Once", mentions: [] },
+              firstEntryOnly: true,
+            }),
+            makeStarter({
+              id: "always",
+              name: "Always",
+              prompt: { text: "Always", mentions: [] },
+              firstEntryOnly: false,
+            }),
+          ],
+        },
+      }),
+      tasks: [makeTask({ id: "t1", status: "todo" })],
+    });
+    await ctx.core.reconcile();
+
+    const first = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+    expect(first.runs.map((run) => run.starterId)).toEqual(["once", "always"]);
+
+    await ctx.core.moveTask({ taskId: "t1", status: "todo" });
+    const second = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+    expect(second.runs.map((run) => run.starterId)).toEqual(["always"]);
+    expect(ctx.spawnCalls).toHaveLength(3);
+  });
 });
 
 describe("config", () => {
@@ -542,6 +670,24 @@ describe("config", () => {
         (signal) => signal.channel === "config-changed",
       ),
     ).toBe(true);
+  });
+
+  it("defaults first-entry-only to true for stored configs from before the attribute", async () => {
+    const ctx = await setup();
+    const legacy = JSON.parse(
+      JSON.stringify(
+        makeConfig({
+          starters: {
+            todo: [makeStarter({ id: "s1" })],
+          },
+        }),
+      ),
+    ) as { starters: { todo: Array<{ firstEntryOnly?: boolean }> } };
+    delete legacy.starters.todo[0]!.firstEntryOnly;
+    await ctx.host.bb.storage.kv.set("config", legacy);
+
+    const loaded = await ctx.core.getConfig();
+    expect(loaded.starters.todo[0]).toMatchObject({ id: "s1", firstEntryOnly: true });
   });
 
   it("validates enabled statuses, starter prompts, mentions, and defaults", async () => {

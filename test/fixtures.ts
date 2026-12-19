@@ -69,6 +69,7 @@ export function makeStarter(overrides: Partial<Starter> & { id: string }): Start
   return {
     name: "Plan it",
     prompt: makeSkillMention("plan-the-work"),
+    firstEntryOnly: true,
     ...overrides,
   };
 }

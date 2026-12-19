@@ -4,13 +4,17 @@ import {
   definePluginApp,
   experimental_PermissionModePicker as PermissionModePicker,
   experimental_ProviderModelPicker as ProviderModelPicker,
+  experimental_useThread,
   experimental_VoiceInputTextarea as VoiceInputTextarea,
   useBbContext,
   useBbNavigate,
   useRealtime,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
+import type {
+  ExperimentalProviderModelPickerValue,
+  ExperimentalThreadState,
+} from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./contract";
 import {
   STATUS_LABELS,
@@ -26,6 +30,7 @@ import {
   starterDisplayName,
   taskTitleFromPrompt,
   type BoardData,
+  type BoardRun,
   type BoardTask,
   type SkillOption,
   type Starter,
@@ -74,6 +79,102 @@ function runNotice(action: string, runs: BoardData["tasks"][number]["runs"]): st
   if (started > 0) parts.push(`started ${started} thread${started === 1 ? "" : "s"}`);
   if (failed > 0) parts.push(`${failed} failed`);
   return parts.join(" · ");
+}
+
+type RunThreadStatus = "running" | "failed" | "done";
+
+const RUN_THREAD_STATUS_LABELS: Record<RunThreadStatus, string> = {
+  running: "Running",
+  failed: "Failed",
+  done: "Done",
+};
+
+const BUSY_THREAD_STATUSES = new Set([
+  "active",
+  "pending",
+  "provisioning",
+  "starting",
+  "stopping",
+  "waiting-for-host",
+]);
+
+function resolveRunThreadStatus(
+  run: BoardRun,
+  threadState: ExperimentalThreadState,
+): RunThreadStatus {
+  if (run.state === "failed" || run.threadId === null) return "failed";
+  if (threadState.status === "loading") return "running";
+  if (threadState.status !== "ready") return "done";
+  const { runtime, status } = threadState.thread;
+  if (runtime.displayStatus === "error" || status === "error") return "failed";
+  if (runtime.displayStatus === "idle" || status === "idle") return "done";
+  if (BUSY_THREAD_STATUSES.has(runtime.displayStatus) || BUSY_THREAD_STATUSES.has(status)) {
+    return "running";
+  }
+  return "done";
+}
+
+function RunStatusIcon({ status }: { status: RunThreadStatus }) {
+  const label = RUN_THREAD_STATUS_LABELS[status];
+  if (status === "running") {
+    return (
+      <span
+        role="img"
+        aria-label={label}
+        data-run-status={status}
+        className="inline-block h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-foreground"
+      />
+    );
+  }
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      data-run-status={status}
+      className={`inline-block h-3 w-3 shrink-0 rounded-full ${
+        status === "failed" ? "bg-destructive" : "bg-success"
+      }`}
+    />
+  );
+}
+
+function RunChip({
+  run,
+  taskKey,
+  onOpenThread,
+}: {
+  run: BoardRun;
+  taskKey: string;
+  onOpenThread: (threadId: string) => void;
+}) {
+  const threadState = experimental_useThread(run.threadId ?? "");
+  const status = resolveRunThreadStatus(run, threadState);
+  const statusLabel = RUN_THREAD_STATUS_LABELS[status];
+
+  if (run.state === "started" && run.threadId !== null) {
+    return (
+      <button
+        type="button"
+        aria-label={`Open thread ${run.starterName} for ${taskKey}`}
+        title={`Open thread: ${run.starterName} · ${statusLabel}`}
+        className="inline-flex max-w-full items-center gap-1.5 rounded border border-border px-1.5 py-0.5 text-left text-xs hover:bg-state-hover"
+        onClick={() => onOpenThread(run.threadId!)}
+      >
+        <RunStatusIcon status={status} />
+        <span className="min-w-0 truncate">{run.starterName}</span>
+      </button>
+    );
+  }
+
+  return (
+    <span
+      title={run.error ?? statusLabel}
+      className="inline-flex max-w-full items-center gap-1.5 rounded border border-destructive/40 px-1.5 py-0.5 text-xs text-destructive"
+    >
+      <RunStatusIcon status={status} />
+      <span className="min-w-0 truncate">{run.starterName}: failed</span>
+    </span>
+  );
 }
 
 function ThinFactoryPage() {
@@ -457,30 +558,16 @@ function ThinFactoryPage() {
                               </div>
                               {task.runs.length > 0 ? (
                                 <div className="flex flex-wrap gap-1">
-                                  {task.runs.map((run) =>
-                                    run.state === "started" && run.threadId !== null ? (
-                                      <button
-                                        key={run.id}
-                                        type="button"
-                                        aria-label={`Open thread ${run.starterName} for ${task.key}`}
-                                        title={`Open thread: ${run.starterName}`}
-                                        className="max-w-full truncate rounded border border-border px-1.5 py-0.5 text-left text-xs hover:bg-state-hover"
-                                        onClick={() =>
-                                          navigate.toThread(run.threadId!, { split: true })
-                                        }
-                                      >
-                                        {run.starterName}
-                                      </button>
-                                    ) : (
-                                      <span
-                                        key={run.id}
-                                        title={run.error ?? undefined}
-                                        className="max-w-full truncate rounded border border-destructive/40 px-1.5 py-0.5 text-xs text-destructive"
-                                      >
-                                        {run.starterName}: failed
-                                      </span>
-                                    ),
-                                  )}
+                                  {task.runs.map((run) => (
+                                    <RunChip
+                                      key={run.id}
+                                      run={run}
+                                      taskKey={task.key}
+                                      onOpenThread={(threadId) =>
+                                        navigate.toThread(threadId, { split: true })
+                                      }
+                                    />
+                                  ))}
                                 </div>
                               ) : null}
                               <select
@@ -594,7 +681,7 @@ function StarterEditor({
           ))}
         </div>
       ) : null}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <select
           aria-label={`Add skill to ${statusLabel} starter ${index + 1}`}
           value=""
@@ -617,6 +704,18 @@ function StarterEditor({
           ))}
         </select>
       </div>
+      <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
+        <input
+          type="checkbox"
+          checked={starter.firstEntryOnly}
+          aria-label={`${statusLabel} starter ${index + 1} only create a thread on first entry`}
+          onChange={(event) =>
+            onChange({ ...starter, firstEntryOnly: event.target.checked })
+          }
+          className="h-3.5 w-3.5 accent-primary"
+        />
+        Only create a thread on first entry into this status
+      </label>
     </div>
   );
 }
@@ -717,6 +816,7 @@ function ThinFactorySettings() {
         id: createStarterId(),
         name: "",
         prompt: { text: "", mentions: [] },
+        firstEntryOnly: true,
       };
       return {
         ...current,

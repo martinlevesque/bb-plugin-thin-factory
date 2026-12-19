@@ -8,7 +8,8 @@ import {
   type RenderedSlot,
   type RenderSlotOptions,
 } from "@get-bb/plugin-sdk/testing/app";
-import { rpcContract } from "../contract";
+import type { ExperimentalThreadState } from "@get-bb/plugin-sdk/app";
+import { configSchema, rpcContract } from "../contract";
 import type { BoardTask, ThinFactoryConfig } from "../shared";
 import { makeConfig, makeProject, makeSkill, makeStarter } from "./fixtures";
 
@@ -26,14 +27,58 @@ afterEach(() => {
   slots = [];
 });
 
-function mountNav(rpc: TestRpc, contextProjectId: string | null = "proj_ctx") {
+function mountNav(
+  rpc: TestRpc,
+  contextProjectId: string | null = "proj_ctx",
+  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads">> = {},
+) {
   const slot = renderSlot(
     app.navPanels[0]!,
     { subPath: "" },
-    { context: { projectId: contextProjectId }, experimental_rpcContract: rpcContract, rpc },
+    {
+      context: { projectId: contextProjectId },
+      experimental_rpcContract: rpcContract,
+      rpc,
+      ...options,
+    },
   );
   slots.push(slot);
   return slot;
+}
+
+function makeThreadState(
+  status: "active" | "idle" | "error" | "pending" | "starting" | "stopping",
+  displayStatus: "active" | "idle" | "error" | "pending" | "starting" | "stopping" = status,
+): ExperimentalThreadState {
+  return {
+    status: "ready",
+    thread: {
+      id: "thr_test",
+      projectId: "proj_ctx",
+      providerId: "codex",
+      title: "Thread",
+      titleFallback: null,
+      status,
+      runtime: { displayStatus, failure: null },
+      archivedAt: null,
+      createdAt: 1,
+      deletedAt: null,
+      environmentId: null,
+      lastReadAt: null,
+      latestAttentionAt: 0,
+      lifecycleOwnerThreadId: null,
+      originKind: null,
+      originPluginId: null,
+      parentNotifications: "auto",
+      parentThreadId: null,
+      pinnedAt: null,
+      sectionId: null,
+      sourceThreadId: null,
+      updatedAt: 1,
+      visibility: "visible",
+      workEnvironmentIds: [],
+    },
+  };
 }
 
 function mountSettings(rpc: TestRpc) {
@@ -95,7 +140,7 @@ describe("Thin Factory page", () => {
         task: { id: input.taskId, key: "PAY-1", title: "Fix checkout", status: input.status },
         runs: [],
       }),
-      config_set: (input) => ({ config: input.config }),
+      config_set: (input) => ({ config: configSchema.parse(input.config) }),
     });
 
     const projectSelect = await slot.findByRole("combobox", { name: "Tasks project" });
@@ -157,6 +202,118 @@ describe("Thin Factory page", () => {
     });
   });
 
+  it("shows a spinner for running threads, red for failed ones, and green for finished ones", async () => {
+    const config = makeConfig({ enabledStatuses: ["todo"] });
+    const task: BoardTask = {
+      id: "t1",
+      projectId: "tp_1",
+      key: "TFT-1",
+      title: "Status icons",
+      status: "todo",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+      runs: [
+        {
+          id: "run_running",
+          taskId: "t1",
+          taskKey: "TFT-1",
+          taskTitle: "Status icons",
+          taskStatus: "todo",
+          starterId: "s1",
+          starterName: "Working",
+          threadId: "thr_running",
+          state: "started",
+          error: null,
+          createdAt: 1,
+        },
+        {
+          id: "run_done",
+          taskId: "t1",
+          taskKey: "TFT-1",
+          taskTitle: "Status icons",
+          taskStatus: "todo",
+          starterId: "s2",
+          starterName: "Finished",
+          threadId: "thr_done",
+          state: "started",
+          error: null,
+          createdAt: 2,
+        },
+        {
+          id: "run_failed_thread",
+          taskId: "t1",
+          taskKey: "TFT-1",
+          taskTitle: "Status icons",
+          taskStatus: "todo",
+          starterId: "s3",
+          starterName: "Errored",
+          threadId: "thr_failed",
+          state: "started",
+          error: null,
+          createdAt: 3,
+        },
+        {
+          id: "run_failed_spawn",
+          taskId: "t1",
+          taskKey: "TFT-1",
+          taskTitle: "Status icons",
+          taskStatus: "todo",
+          starterId: "s4",
+          starterName: "Spawn failed",
+          threadId: null,
+          state: "failed",
+          error: "spawn failed",
+          createdAt: 4,
+        },
+      ],
+    };
+
+    const slot = mountNav(
+      {
+        config_get: () => ({ config }),
+        skills_list: () => ({ skills: [] }),
+        board_get: () => ({
+          projects: [makeProject()],
+          selectedProjectId: "tp_1",
+          tasks: [task],
+        }),
+        quick_add: () => ({
+          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo" },
+          runs: [],
+        }),
+        move_task: () => ({
+          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo" },
+          runs: [],
+        }),
+        config_set: (input) => ({ config: configSchema.parse(input.config) }),
+      },
+      "proj_ctx",
+      {
+        threads: {
+          thr_running: makeThreadState("active"),
+          thr_done: makeThreadState("idle"),
+          thr_failed: makeThreadState("error"),
+        },
+      },
+    );
+
+    await slot.findByText("Status icons");
+    const running = slot.getByRole("img", { name: "Running" });
+    expect(running.getAttribute("data-run-status")).toBe("running");
+    expect(running.className).toContain("animate-spin");
+
+    const done = slot.getByRole("img", { name: "Done" });
+    expect(done.getAttribute("data-run-status")).toBe("done");
+    expect(done.className).toContain("bg-success");
+
+    const failed = slot.getAllByRole("img", { name: "Failed" });
+    expect(failed).toHaveLength(2);
+    for (const icon of failed) {
+      expect(icon.getAttribute("data-run-status")).toBe("failed");
+      expect(icon.className).toContain("bg-destructive");
+    }
+  });
+
   it("shows a settings hint when no default model is configured", async () => {
     const config = makeConfig({
       defaults: { providerId: "", model: "" },
@@ -178,7 +335,7 @@ describe("Thin Factory page", () => {
         task: { id: "t1", key: "TFT-1", title: "x", status: "todo" },
         runs: [],
       }),
-      config_set: (input) => ({ config: input.config }),
+      config_set: (input) => ({ config: configSchema.parse(input.config) }),
     });
     expect(
       await slot.findByText(/Choose a default provider and model in Settings before starting threads/),
@@ -256,7 +413,7 @@ describe("Thin Factory page", () => {
           runs: [],
         };
       },
-      config_set: (input) => ({ config: input.config }),
+      config_set: (input) => ({ config: configSchema.parse(input.config) }),
     });
 
     const link = await slot.findByRole("button", {
@@ -312,8 +469,9 @@ describe("Thin Factory settings", () => {
       config_get: () => ({ config: initial }),
       skills_list: () => ({ skills }),
       config_set: (input) => {
-        savedRef.value = input;
-        return { config: input.config };
+        const config = configSchema.parse(input.config);
+        savedRef.value = { config };
+        return { config };
       },
       board_get: () => ({ projects: [], selectedProjectId: null, tasks: [] }),
       quick_add: () => ({
@@ -333,6 +491,12 @@ describe("Thin Factory settings", () => {
 
     const doneCheckbox = slot.getByRole("checkbox", { name: "Done" }) as HTMLInputElement;
     expect(doneCheckbox.checked).toBe(true);
+    const doneFirstEntry = slot.getByRole("checkbox", {
+      name: "Done starter 1 only create a thread on first entry",
+    }) as HTMLInputElement;
+    expect(doneFirstEntry.checked).toBe(true);
+    fireEvent.click(doneFirstEntry);
+    expect(doneFirstEntry.checked).toBe(false);
     fireEvent.click(doneCheckbox);
     expect(doneCheckbox.checked).toBe(false);
 
@@ -340,6 +504,12 @@ describe("Thin Factory settings", () => {
     fireEvent.change(slot.getByLabelText("To do starter 1 name"), {
       target: { value: "Triage" },
     });
+    const toDoFirstEntry = slot.getByRole("checkbox", {
+      name: "To do starter 1 only create a thread on first entry",
+    }) as HTMLInputElement;
+    expect(toDoFirstEntry.checked).toBe(true);
+    fireEvent.click(toDoFirstEntry);
+    expect(toDoFirstEntry.checked).toBe(false);
     const prompt = slot.getByLabelText("To do starter 1 prompt") as HTMLTextAreaElement;
     fireEvent.change(prompt, { target: { value: "Check the issue" } });
     fireEvent.change(slot.getByLabelText("Add skill to To do starter 1"), {
@@ -373,10 +543,12 @@ describe("Thin Factory settings", () => {
       id: "done-starter",
       name: "Done check",
       prompt: { text: "Verify it", mentions: [] },
+      firstEntryOnly: false,
     });
 
     const starter = config.starters.todo[0]!;
     expect(starter.name).toBe("Triage");
+    expect(starter.firstEntryOnly).toBe(false);
     expect(starter.prompt.text.startsWith("Please ")).toBe(true);
     expect(starter.prompt.mentions).toHaveLength(1);
     const mention = starter.prompt.mentions[0]!;
@@ -403,7 +575,7 @@ describe("Thin Factory settings", () => {
       skills_list: () => ({ skills: [] }),
       config_set: (input) => {
         saveCount += 1;
-        return { config: input.config };
+        return { config: configSchema.parse(input.config) };
       },
       board_get: () => ({ projects: [], selectedProjectId: null, tasks: [] }),
       quick_add: () => ({
@@ -418,6 +590,10 @@ describe("Thin Factory settings", () => {
 
     await slot.findByText("Initial threads");
     fireEvent.click(slot.getByRole("button", { name: "Add starter for Backlog" }));
+    const firstEntry = slot.getByRole("checkbox", {
+      name: "Backlog starter 1 only create a thread on first entry",
+    }) as HTMLInputElement;
+    expect(firstEntry.checked).toBe(true);
     fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
     expect(
       await slot.findByText(/Fill in or remove empty initial thread prompts before saving/),
