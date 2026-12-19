@@ -21,6 +21,34 @@ export const STATUS_LABELS: Record<TaskStatus, string> = {
 export const PERMISSION_MODES = ["accept-edits", "auto", "full"] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
+export const TASK_TYPES = ["task", "bug", "pr_review", "research"] as const;
+
+export type TaskType = (typeof TASK_TYPES)[number];
+
+export const DEFAULT_TASK_TYPE: TaskType = "task";
+
+export const TASK_TYPE_LABELS: Record<TaskType, string> = {
+  task: "Task",
+  bug: "Bug",
+  pr_review: "PR Review",
+  research: "Research",
+};
+
+export const TASK_TYPE_COLORS: Record<TaskType, string> = {
+  task: "#3b82f6",
+  bug: "#ef4444",
+  pr_review: "#a855f7",
+  research: "#f59e0b",
+};
+
+export function isTaskType(value: unknown): value is TaskType {
+  return typeof value === "string" && (TASK_TYPES as readonly string[]).includes(value);
+}
+
+export function taskTypeOrDefault(value: unknown): TaskType {
+  return isTaskType(value) ? value : DEFAULT_TASK_TYPE;
+}
+
 export type SkillOrigin = "project" | "user";
 
 export interface SkillOption {
@@ -50,9 +78,10 @@ export interface PromptDraft {
   mentions: PromptMention[];
 }
 
-export interface Starter {
+export interface Trigger {
   id: string;
   name: string;
+  taskType: TaskType;
   prompt: PromptDraft;
   firstEntryOnly: boolean;
 }
@@ -68,7 +97,7 @@ export interface ThreadDefaults {
 export interface ThinFactoryConfig {
   defaults: ThreadDefaults;
   enabledStatuses: TaskStatus[];
-  starters: Record<TaskStatus, Starter[]>;
+  triggers: Record<TaskStatus, Trigger[]>;
 }
 
 export interface BoardRun {
@@ -77,8 +106,8 @@ export interface BoardRun {
   taskKey: string;
   taskTitle: string;
   taskStatus: TaskStatus;
-  starterId: string;
-  starterName: string;
+  triggerId: string;
+  triggerName: string;
   threadId: string | null;
   state: "started" | "failed";
   error: string | null;
@@ -91,6 +120,7 @@ export interface BoardTask {
   key: string;
   title: string;
   status: TaskStatus;
+  taskType: TaskType;
   createdAt: string;
   updatedAt: string;
   runs: BoardRun[];
@@ -114,6 +144,7 @@ export interface TaskSummary {
   key: string;
   title: string;
   status: TaskStatus;
+  taskType: TaskType;
 }
 
 export interface MutationResult {
@@ -130,7 +161,7 @@ export function defaultConfig(): ThinFactoryConfig {
       permissionMode: "auto",
     },
     enabledStatuses: [...TASK_STATUSES],
-    starters: {
+    triggers: {
       backlog: [],
       todo: [],
       in_progress: [],
@@ -185,16 +216,16 @@ export function promptPreview(prompt: string | PromptDraft): string {
   return clipText(line.replace(/\s+/g, " "), 48);
 }
 
-export function starterDisplayName(starter: Pick<Starter, "name" | "prompt">): string {
-  return starter.name.trim() || promptPreview(starter.prompt) || "Starter";
+export function triggerDisplayName(trigger: Pick<Trigger, "name" | "prompt">): string {
+  return trigger.name.trim() || promptPreview(trigger.prompt) || "Trigger";
 }
 
-export function createStarterId(): string {
+export function createTriggerId(): string {
   const cryptoApi = globalThis.crypto;
   if (cryptoApi !== undefined && typeof cryptoApi.randomUUID === "function") {
     return cryptoApi.randomUUID();
   }
-  return `starter-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  return `trigger-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
 function isTokenBoundary(text: string, start: number, end: number): boolean {

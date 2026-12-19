@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { BoardRun, TaskStatus } from "./shared";
+import { isTaskType, type BoardRun, type TaskStatus, type TaskType } from "./shared";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -23,8 +23,8 @@ const MIGRATIONS = [
     task_key TEXT NOT NULL,
     task_title TEXT NOT NULL,
     task_status TEXT NOT NULL,
-    starter_id TEXT NOT NULL,
-    starter_name TEXT NOT NULL,
+    trigger_id TEXT NOT NULL,
+    trigger_name TEXT NOT NULL,
     thread_id TEXT,
     state TEXT NOT NULL,
     error TEXT,
@@ -43,6 +43,10 @@ const MIGRATIONS = [
   )`,
   `INSERT OR IGNORE INTO task_status_entries (task_id, status, entered_at)
     SELECT task_id, status, updated_at FROM task_state`,
+  `CREATE TABLE IF NOT EXISTS task_types (
+    task_id TEXT PRIMARY KEY,
+    task_type TEXT NOT NULL
+  )`,
 ];
 
 interface RunRow {
@@ -51,8 +55,8 @@ interface RunRow {
   task_key: string;
   task_title: string;
   task_status: TaskStatus;
-  starter_id: string;
-  starter_name: string;
+  trigger_id: string;
+  trigger_name: string;
   thread_id: string | null;
   state: "started" | "failed";
   error: string | null;
@@ -76,6 +80,9 @@ export interface TaskStore {
   insertRun(run: BoardRun): void;
   listRuns(): BoardRun[];
   recordStatusEntry(taskId: string, status: TaskStatus, now: number): boolean;
+  getTaskType(taskId: string): TaskType | null;
+  setTaskType(taskId: string, taskType: TaskType): void;
+  loadTaskTypes(): Map<string, TaskType>;
 }
 
 function createStore(db: Db): TaskStore {
@@ -150,7 +157,7 @@ function createStore(db: Db): TaskStore {
     insertRun(run) {
       db.prepare(
         `INSERT INTO runs (
-          id, task_id, task_key, task_title, task_status, starter_id, starter_name,
+          id, task_id, task_key, task_title, task_status, trigger_id, trigger_name,
           thread_id, state, error, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
@@ -159,8 +166,8 @@ function createStore(db: Db): TaskStore {
         run.taskKey,
         run.taskTitle,
         run.taskStatus,
-        run.starterId,
-        run.starterName,
+        run.triggerId,
+        run.triggerName,
         run.threadId,
         run.state,
         run.error,
@@ -170,7 +177,7 @@ function createStore(db: Db): TaskStore {
     listRuns() {
       const rows = db
         .prepare(
-          `SELECT id, task_id, task_key, task_title, task_status, starter_id, starter_name,
+          `SELECT id, task_id, task_key, task_title, task_status, trigger_id, trigger_name,
             thread_id, state, error, created_at
           FROM runs ORDER BY created_at ASC, rowid ASC`,
         )
@@ -181,8 +188,8 @@ function createStore(db: Db): TaskStore {
         taskKey: row.task_key,
         taskTitle: row.task_title,
         taskStatus: row.task_status,
-        starterId: row.starter_id,
-        starterName: row.starter_name,
+        triggerId: row.trigger_id,
+        triggerName: row.trigger_name,
         threadId: row.thread_id,
         state: row.state,
         error: row.error,
@@ -196,6 +203,29 @@ function createStore(db: Db): TaskStore {
         )
         .run(taskId, status, now);
       return result.changes > 0;
+    },
+    getTaskType(taskId) {
+      const row = db
+        .prepare("SELECT task_type FROM task_types WHERE task_id = ?")
+        .get(taskId) as { task_type: string } | undefined;
+      if (row === undefined) return null;
+      return isTaskType(row.task_type) ? row.task_type : null;
+    },
+    setTaskType(taskId, taskType) {
+      db.prepare(
+        `INSERT INTO task_types (task_id, task_type) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET task_type = excluded.task_type`,
+      ).run(taskId, taskType);
+    },
+    loadTaskTypes() {
+      const rows = db
+        .prepare("SELECT task_id, task_type FROM task_types")
+        .all() as Array<{ task_id: string; task_type: string }>;
+      const types = new Map<string, TaskType>();
+      for (const row of rows) {
+        if (isTaskType(row.task_type)) types.set(row.task_id, row.task_type);
+      }
+      return types;
     },
   };
 }

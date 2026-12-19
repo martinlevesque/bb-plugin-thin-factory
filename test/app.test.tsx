@@ -11,7 +11,7 @@ import {
 import type { ExperimentalThreadState } from "@get-bb/plugin-sdk/app";
 import { configSchema, rpcContract } from "../contract";
 import type { BoardTask, ThinFactoryConfig } from "../shared";
-import { makeConfig, makeProject, makeSkill, makeStarter } from "./fixtures";
+import { makeConfig, makeProject, makeSkill, makeTrigger } from "./fixtures";
 
 type TestRpc = NonNullable<RenderSlotOptions<typeof rpcContract>["rpc"]>;
 
@@ -92,12 +92,12 @@ function mountSettings(rpc: TestRpc) {
 }
 
 describe("Thin Factory page", () => {
-  it("quick-adds a task with the checked starters and sends none for an unlinked project", async () => {
+  it("quick-adds a task with the checked triggers and sends none for an unlinked project", async () => {
     const config = makeConfig({
-      starters: {
+      triggers: {
         todo: [
-          makeStarter({ id: "plan", name: "Plan the work" }),
-          makeStarter({
+          makeTrigger({ id: "plan", name: "Plan the work" }),
+          makeTrigger({
             id: "build",
             name: "Build it",
             prompt: { text: "Build it", mentions: [] },
@@ -132,12 +132,19 @@ describe("Thin Factory page", () => {
             key: input.projectId === "tp_other" ? "OTH-1" : "PAY-1",
             title: "Fix checkout",
             status: input.status,
+            taskType: input.taskType ?? "task",
           },
           runs: [],
         };
       },
       move_task: (input) => ({
-        task: { id: input.taskId, key: "PAY-1", title: "Fix checkout", status: input.status },
+        task: {
+          id: input.taskId,
+          key: "PAY-1",
+          title: "Fix checkout",
+          status: input.status,
+          taskType: "task",
+        },
         runs: [],
       }),
       config_set: (input) => ({ config: configSchema.parse(input.config) }),
@@ -172,7 +179,8 @@ describe("Thin Factory page", () => {
       projectId: "tp_ctx",
       prompt: "Fix checkout\nDetails here",
       status: "todo",
-      starterIds: ["plan"],
+      taskType: "task",
+      triggerIds: ["plan"],
     });
     await waitFor(() => expect(prompt.value).toBe(""));
     expect(await slot.findByText(/Created PAY-1/)).toBeTruthy();
@@ -198,7 +206,83 @@ describe("Thin Factory page", () => {
       projectId: "tp_other",
       prompt: "Write docs",
       status: "todo",
-      starterIds: [],
+      taskType: "task",
+      triggerIds: [],
+    });
+  });
+
+  it("filters triggers by task type and sends the selected type on quick-add", async () => {
+    const config = makeConfig({
+      enabledStatuses: ["todo"],
+      triggers: {
+        todo: [
+          makeTrigger({ id: "task-plan", name: "Plan it", taskType: "task" }),
+          makeTrigger({
+            id: "bug-fix",
+            name: "Fix bug",
+            taskType: "bug",
+            prompt: { text: "Fix bug", mentions: [] },
+          }),
+        ],
+      },
+    });
+    const quickAddCalls: Array<Record<string, unknown>> = [];
+    const slot = mountNav({
+      config_get: () => ({ config }),
+      skills_list: () => ({ skills: [] }),
+      board_get: () => ({
+        projects: [makeProject()],
+        selectedProjectId: "tp_1",
+        tasks: [],
+      }),
+      quick_add: (input) => {
+        quickAddCalls.push(input as Record<string, unknown>);
+        return {
+          task: {
+            id: "t1",
+            key: "TFT-1",
+            title: "Crash",
+            status: input.status,
+            taskType: input.taskType ?? "task",
+          },
+          runs: [],
+        };
+      },
+      move_task: (input) => ({
+        task: { id: input.taskId, key: "TFT-1", title: "Crash", status: input.status, taskType: "task" },
+        runs: [],
+      }),
+      config_set: (input) => ({ config: configSchema.parse(input.config) }),
+    });
+
+    const taskTypeSelect = (await slot.findByRole("combobox", {
+      name: "Task type",
+    })) as HTMLSelectElement;
+    expect(taskTypeSelect.value).toBe("task");
+    const planCheckbox = (await slot.findByRole("checkbox", {
+      name: "Plan it",
+    })) as HTMLInputElement;
+    expect(planCheckbox.checked).toBe(true);
+    expect(slot.queryByRole("checkbox", { name: "Fix bug" })).toBeNull();
+
+    fireEvent.change(taskTypeSelect, { target: { value: "bug" } });
+    const bugCheckbox = (await slot.findByRole("checkbox", {
+      name: "Fix bug",
+    })) as HTMLInputElement;
+    expect(bugCheckbox.checked).toBe(true);
+    expect(slot.queryByRole("checkbox", { name: "Plan it" })).toBeNull();
+
+    fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+      target: { value: "Crash on checkout" },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+    expect(quickAddCalls[0]).toEqual({
+      projectId: "tp_1",
+      prompt: "Crash on checkout",
+      status: "todo",
+      taskType: "bug",
+      triggerIds: ["bug-fix"],
     });
   });
 
@@ -210,6 +294,7 @@ describe("Thin Factory page", () => {
       key: "TFT-1",
       title: "Status icons",
       status: "todo",
+      taskType: "bug",
       createdAt: "2026-01-01T00:00:00.000Z",
       updatedAt: "2026-01-01T00:00:00.000Z",
       runs: [
@@ -219,8 +304,8 @@ describe("Thin Factory page", () => {
           taskKey: "TFT-1",
           taskTitle: "Status icons",
           taskStatus: "todo",
-          starterId: "s1",
-          starterName: "Working",
+          triggerId: "s1",
+          triggerName: "Working",
           threadId: "thr_running",
           state: "started",
           error: null,
@@ -232,8 +317,8 @@ describe("Thin Factory page", () => {
           taskKey: "TFT-1",
           taskTitle: "Status icons",
           taskStatus: "todo",
-          starterId: "s2",
-          starterName: "Finished",
+          triggerId: "s2",
+          triggerName: "Finished",
           threadId: "thr_done",
           state: "started",
           error: null,
@@ -245,8 +330,8 @@ describe("Thin Factory page", () => {
           taskKey: "TFT-1",
           taskTitle: "Status icons",
           taskStatus: "todo",
-          starterId: "s3",
-          starterName: "Errored",
+          triggerId: "s3",
+          triggerName: "Errored",
           threadId: "thr_failed",
           state: "started",
           error: null,
@@ -258,8 +343,8 @@ describe("Thin Factory page", () => {
           taskKey: "TFT-1",
           taskTitle: "Status icons",
           taskStatus: "todo",
-          starterId: "s4",
-          starterName: "Spawn failed",
+          triggerId: "s4",
+          triggerName: "Spawn failed",
           threadId: null,
           state: "failed",
           error: "spawn failed",
@@ -278,11 +363,11 @@ describe("Thin Factory page", () => {
           tasks: [task],
         }),
         quick_add: () => ({
-          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo" },
+          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo", taskType: "bug" },
           runs: [],
         }),
         move_task: () => ({
-          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo" },
+          task: { id: "t1", key: "TFT-1", title: "Status icons", status: "todo", taskType: "bug" },
           runs: [],
         }),
         config_set: (input) => ({ config: configSchema.parse(input.config) }),
@@ -298,6 +383,9 @@ describe("Thin Factory page", () => {
     );
 
     await slot.findByText("Status icons");
+    const typeBadge = slot.getByRole("img", { name: "Bug task type" });
+    expect(typeBadge.getAttribute("data-task-type")).toBe("bug");
+    expect(typeBadge.getAttribute("style")).toContain("rgb(239, 68, 68)");
     const running = slot.getByRole("img", { name: "Running" });
     expect(running.getAttribute("data-run-status")).toBe("running");
     expect(running.className).toContain("animate-spin");
@@ -328,11 +416,11 @@ describe("Thin Factory page", () => {
         tasks: [],
       }),
       quick_add: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "todo" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "todo", taskType: "task" },
         runs: [],
       }),
       move_task: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "todo" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "todo", taskType: "task" },
         runs: [],
       }),
       config_set: (input) => ({ config: configSchema.parse(input.config) }),
@@ -360,6 +448,7 @@ describe("Thin Factory page", () => {
         key: "TFT-1",
         title: "Fix checkout",
         status: "todo",
+        taskType: "task",
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
         runs: [],
@@ -370,6 +459,7 @@ describe("Thin Factory page", () => {
         key: "TFT-2",
         title: "Ship it",
         status: "done",
+        taskType: "research",
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
         runs: [
@@ -379,8 +469,8 @@ describe("Thin Factory page", () => {
             taskKey: "TFT-2",
             taskTitle: "Ship it",
             taskStatus: "done",
-            starterId: "s1",
-            starterName: "Review",
+            triggerId: "s1",
+            triggerName: "Review",
             threadId: "thr_9",
             state: "started",
             error: null,
@@ -400,7 +490,7 @@ describe("Thin Factory page", () => {
         return { projects, selectedProjectId: "tp_1", tasks: boardTasks };
       },
       quick_add: () => ({
-        task: { id: "t3", key: "TFT-3", title: "x", status: "todo" },
+        task: { id: "t3", key: "TFT-3", title: "x", status: "todo", taskType: "task" },
         runs: [],
       }),
       move_task: (input) => {
@@ -409,7 +499,13 @@ describe("Thin Factory page", () => {
           task.id === input.taskId ? { ...task, status: input.status } : task,
         );
         return {
-          task: { id: input.taskId, key: "TFT-1", title: "Fix checkout", status: input.status },
+          task: {
+            id: input.taskId,
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: input.status,
+            taskType: "task",
+          },
           runs: [],
         };
       },
@@ -447,12 +543,12 @@ describe("Thin Factory page", () => {
 });
 
 describe("Thin Factory settings", () => {
-  it("edits defaults, statuses, and starters with skill mentions, preserving hidden starters", async () => {
+  it("edits defaults, statuses, and triggers with skill mentions, preserving hidden triggers", async () => {
     const initial = makeConfig({
-      starters: {
+      triggers: {
         done: [
-          makeStarter({
-            id: "done-starter",
+          makeTrigger({
+            id: "done-trigger",
             name: "Done check",
             prompt: { text: "Verify it", mentions: [] },
           }),
@@ -475,11 +571,11 @@ describe("Thin Factory settings", () => {
       },
       board_get: () => ({ projects: [], selectedProjectId: null, tasks: [] }),
       quick_add: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "todo" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "todo", taskType: "task" },
         runs: [],
       }),
       move_task: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "todo" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "todo", taskType: "task" },
         runs: [],
       }),
     });
@@ -492,7 +588,7 @@ describe("Thin Factory settings", () => {
     const doneCheckbox = slot.getByRole("checkbox", { name: "Done" }) as HTMLInputElement;
     expect(doneCheckbox.checked).toBe(true);
     const doneFirstEntry = slot.getByRole("checkbox", {
-      name: "Done starter 1 only create a thread on first entry",
+      name: "Done trigger 1 only create a thread on first entry",
     }) as HTMLInputElement;
     expect(doneFirstEntry.checked).toBe(true);
     fireEvent.click(doneFirstEntry);
@@ -500,19 +596,22 @@ describe("Thin Factory settings", () => {
     fireEvent.click(doneCheckbox);
     expect(doneCheckbox.checked).toBe(false);
 
-    fireEvent.click(slot.getByRole("button", { name: "Add starter for To do" }));
-    fireEvent.change(slot.getByLabelText("To do starter 1 name"), {
+    fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
+    const toDoTaskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+    expect(toDoTaskType.value).toBe("task");
+    fireEvent.change(toDoTaskType, { target: { value: "bug" } });
+    fireEvent.change(slot.getByLabelText("To do trigger 1 name"), {
       target: { value: "Triage" },
     });
     const toDoFirstEntry = slot.getByRole("checkbox", {
-      name: "To do starter 1 only create a thread on first entry",
+      name: "To do trigger 1 only create a thread on first entry",
     }) as HTMLInputElement;
     expect(toDoFirstEntry.checked).toBe(true);
     fireEvent.click(toDoFirstEntry);
     expect(toDoFirstEntry.checked).toBe(false);
-    const prompt = slot.getByLabelText("To do starter 1 prompt") as HTMLTextAreaElement;
+    const prompt = slot.getByLabelText("To do trigger 1 prompt") as HTMLTextAreaElement;
     fireEvent.change(prompt, { target: { value: "Check the issue" } });
-    fireEvent.change(slot.getByLabelText("Add skill to To do starter 1"), {
+    fireEvent.change(slot.getByLabelText("Add skill to To do trigger 1"), {
       target: { value: "project:plan-the-work" },
     });
     expect(prompt.value).toContain("/plan-the-work");
@@ -538,20 +637,22 @@ describe("Thin Factory settings", () => {
     });
     expect(config.enabledStatuses).not.toContain("done");
     expect(config.enabledStatuses).toHaveLength(5);
-    expect(config.starters.done).toHaveLength(1);
-    expect(config.starters.done[0]).toMatchObject({
-      id: "done-starter",
+    expect(config.triggers.done).toHaveLength(1);
+    expect(config.triggers.done[0]).toMatchObject({
+      id: "done-trigger",
       name: "Done check",
+      taskType: "task",
       prompt: { text: "Verify it", mentions: [] },
       firstEntryOnly: false,
     });
 
-    const starter = config.starters.todo[0]!;
-    expect(starter.name).toBe("Triage");
-    expect(starter.firstEntryOnly).toBe(false);
-    expect(starter.prompt.text.startsWith("Please ")).toBe(true);
-    expect(starter.prompt.mentions).toHaveLength(1);
-    const mention = starter.prompt.mentions[0]!;
+    const trigger = config.triggers.todo[0]!;
+    expect(trigger.name).toBe("Triage");
+    expect(trigger.taskType).toBe("bug");
+    expect(trigger.firstEntryOnly).toBe(false);
+    expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
+    expect(trigger.prompt.mentions).toHaveLength(1);
+    const mention = trigger.prompt.mentions[0]!;
     expect(mention.resource).toEqual({
       kind: "command",
       source: "skill",
@@ -561,10 +662,10 @@ describe("Thin Factory settings", () => {
       label: "plan-the-work",
       argumentHint: null,
     });
-    expect(starter.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+    expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
   });
 
-  it("blocks saving an empty starter prompt or enabled starters without defaults", async () => {
+  it("blocks saving an empty trigger prompt or enabled triggers without defaults", async () => {
     const config = makeConfig({
       defaults: { providerId: "", model: "" },
       enabledStatuses: ["backlog"],
@@ -579,32 +680,32 @@ describe("Thin Factory settings", () => {
       },
       board_get: () => ({ projects: [], selectedProjectId: null, tasks: [] }),
       quick_add: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "backlog" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "backlog", taskType: "task" },
         runs: [],
       }),
       move_task: () => ({
-        task: { id: "t1", key: "TFT-1", title: "x", status: "backlog" },
+        task: { id: "t1", key: "TFT-1", title: "x", status: "backlog", taskType: "task" },
         runs: [],
       }),
     });
 
-    await slot.findByText("Initial threads");
-    fireEvent.click(slot.getByRole("button", { name: "Add starter for Backlog" }));
+    await slot.findByText("Triggers");
+    fireEvent.click(slot.getByRole("button", { name: "Add trigger for Backlog" }));
     const firstEntry = slot.getByRole("checkbox", {
-      name: "Backlog starter 1 only create a thread on first entry",
+      name: "Backlog trigger 1 only create a thread on first entry",
     }) as HTMLInputElement;
     expect(firstEntry.checked).toBe(true);
     fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
     expect(
-      await slot.findByText(/Fill in or remove empty initial thread prompts before saving/),
+      await slot.findByText(/Fill in or remove empty trigger prompts before saving/),
     ).toBeTruthy();
     expect(saveCount).toBe(0);
 
-    const prompt = slot.getByLabelText("Backlog starter 1 prompt");
+    const prompt = slot.getByLabelText("Backlog trigger 1 prompt");
     fireEvent.change(prompt, { target: { value: "Do the work" } });
     fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
     expect(
-      await slot.findByText(/Choose a default provider and model before saving initial threads/),
+      await slot.findByText(/Choose a default provider and model before saving triggers/),
     ).toBeTruthy();
     expect(saveCount).toBe(0);
   });

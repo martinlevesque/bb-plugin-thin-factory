@@ -1,12 +1,15 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
+  DEFAULT_TASK_TYPE,
   PERMISSION_MODES,
   TASK_STATUSES,
+  TASK_TYPES,
   isDefaultsReady,
 } from "./shared";
 
 const taskStatusSchema = z.enum(TASK_STATUSES);
+const taskTypeSchema = z.enum(TASK_TYPES);
 const permissionModeSchema = z.enum(PERMISSION_MODES);
 const promptSkillOriginSchema = z.enum(["builtin", "project", "user"]);
 const skillOriginSchema = z.enum(["project", "user"]);
@@ -77,23 +80,24 @@ const promptDraftSchema = z
     }
   });
 
-const starterSchema = z
+const triggerSchema = z
   .object({
     id: z.string().min(1).max(200),
     name: z.string().max(120),
+    taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
     prompt: promptDraftSchema,
     firstEntryOnly: z.boolean().default(true),
   })
   .strict();
 
-const startersSchema = z
+const triggersSchema = z
   .object({
-    backlog: z.array(starterSchema),
-    todo: z.array(starterSchema),
-    in_progress: z.array(starterSchema),
-    in_review: z.array(starterSchema),
-    done: z.array(starterSchema),
-    canceled: z.array(starterSchema),
+    backlog: z.array(triggerSchema),
+    todo: z.array(triggerSchema),
+    in_progress: z.array(triggerSchema),
+    in_review: z.array(triggerSchema),
+    done: z.array(triggerSchema),
+    canceled: z.array(triggerSchema),
   })
   .strict();
 
@@ -111,7 +115,7 @@ export const configSchema = z
   .object({
     defaults: threadDefaultsSchema,
     enabledStatuses: z.array(taskStatusSchema).min(1, "Enable at least one status."),
-    starters: startersSchema,
+    triggers: triggersSchema,
   })
   .strict()
   .superRefine((config, ctx) => {
@@ -122,34 +126,34 @@ export const configSchema = z
         message: "Each status can only be enabled once.",
       });
     }
-    let hasEnabledStarters = false;
+    let hasEnabledTriggers = false;
     for (const status of TASK_STATUSES) {
       const enabled = config.enabledStatuses.includes(status);
       const ids = new Set<string>();
-      config.starters[status].forEach((starter, index) => {
-        if (ids.has(starter.id)) {
+      config.triggers[status].forEach((trigger, index) => {
+        if (ids.has(trigger.id)) {
           ctx.addIssue({
             code: "custom",
-            path: ["starters", status, index, "id"],
-            message: "Starter ids must be unique within a status.",
+            path: ["triggers", status, index, "id"],
+            message: "Trigger ids must be unique within a status.",
           });
         }
-        ids.add(starter.id);
-        if (enabled && starter.prompt.text.trim() === "") {
+        ids.add(trigger.id);
+        if (enabled && trigger.prompt.text.trim() === "") {
           ctx.addIssue({
             code: "custom",
-            path: ["starters", status, index, "prompt", "text"],
-            message: "Starter prompt cannot be empty.",
+            path: ["triggers", status, index, "prompt", "text"],
+            message: "Trigger prompt cannot be empty.",
           });
         }
       });
-      if (enabled && config.starters[status].length > 0) hasEnabledStarters = true;
+      if (enabled && config.triggers[status].length > 0) hasEnabledTriggers = true;
     }
-    if (hasEnabledStarters && !isDefaultsReady(config.defaults)) {
+    if (hasEnabledTriggers && !isDefaultsReady(config.defaults)) {
       ctx.addIssue({
         code: "custom",
         path: ["defaults"],
-        message: "Choose a default provider and model before saving initial threads.",
+        message: "Choose a default provider and model before saving triggers.",
       });
     }
   });
@@ -159,6 +163,7 @@ const taskSummarySchema = z.object({
   key: z.string(),
   title: z.string(),
   status: taskStatusSchema,
+  taskType: taskTypeSchema,
 });
 
 const boardRunSchema = z.object({
@@ -167,8 +172,8 @@ const boardRunSchema = z.object({
   taskKey: z.string(),
   taskTitle: z.string(),
   taskStatus: taskStatusSchema,
-  starterId: z.string(),
-  starterName: z.string(),
+  triggerId: z.string(),
+  triggerName: z.string(),
   threadId: z.string().nullable(),
   state: z.enum(["started", "failed"]),
   error: z.string().nullable(),
@@ -232,7 +237,8 @@ export const rpcContract = defineRpcContract({
           .min(1, "Write a task prompt first.")
           .refine((value) => value.trim().length > 0, "Write a task prompt first."),
         status: taskStatusSchema,
-        starterIds: z.array(z.string()).default([]),
+        taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
+        triggerIds: z.array(z.string()).default([]),
       })
       .strict(),
     output: z.object({

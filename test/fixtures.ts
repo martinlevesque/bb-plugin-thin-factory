@@ -3,10 +3,10 @@ import {
   type PromptDraft,
   type PromptMention,
   type SkillOption,
-  type Starter,
   type TaskStatus,
   type ThinFactoryConfig,
   type ThreadDefaults,
+  type Trigger,
 } from "../shared";
 import type { TasksProject, TasksTask } from "../tasks";
 
@@ -65,9 +65,10 @@ export function makeSkillMention(
   return { text: `${token} do the work`, mentions: [mention] };
 }
 
-export function makeStarter(overrides: Partial<Starter> & { id: string }): Starter {
+export function makeTrigger(overrides: Partial<Trigger> & { id: string }): Trigger {
   return {
     name: "Plan it",
+    taskType: "task",
     prompt: makeSkillMention("plan-the-work"),
     firstEntryOnly: true,
     ...overrides,
@@ -78,7 +79,7 @@ export function makeConfig(
   overrides: {
     defaults?: Partial<ThreadDefaults>;
     enabledStatuses?: TaskStatus[];
-    starters?: Partial<Record<TaskStatus, Starter[]>>;
+    triggers?: Partial<Record<TaskStatus, Trigger[]>>;
   } = {},
 ): ThinFactoryConfig {
   return {
@@ -91,14 +92,14 @@ export function makeConfig(
       ...overrides.defaults,
     },
     enabledStatuses: overrides.enabledStatuses ?? [...TASK_STATUSES],
-    starters: {
+    triggers: {
       backlog: [],
       todo: [],
       in_progress: [],
       in_review: [],
       done: [],
       canceled: [],
-      ...overrides.starters,
+      ...overrides.triggers,
     },
   };
 }

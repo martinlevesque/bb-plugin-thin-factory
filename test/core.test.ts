@@ -8,7 +8,7 @@ import {
   type ThinFactoryConfig,
 } from "../shared";
 import { TASKS_UNAVAILABLE_MESSAGE, type TasksProject, type TasksTask } from "../tasks";
-import { makeConfig, makeProject, makeStarter, makeTask } from "./fixtures";
+import { makeConfig, makeProject, makeTrigger, makeTask } from "./fixtures";
 
 let hosts: FakePluginHost[] = [];
 
@@ -161,13 +161,13 @@ async function setup(
 }
 
 describe("reconcile", () => {
-  it("seeds the baseline without spawning, then starts enabled starters for a new task", async () => {
+  it("seeds the baseline without spawning, then starts enabled triggers for a new task", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
+        triggers: {
           todo: [
-            makeStarter({ id: "s1", name: "Plan it" }),
-            makeStarter({ id: "s2", name: "Build it", prompt: { text: "Build it", mentions: [] } }),
+            makeTrigger({ id: "s1", name: "Plan it" }),
+            makeTrigger({ id: "s2", name: "Build it", prompt: { text: "Build it", mentions: [] } }),
           ],
         },
       }),
@@ -195,7 +195,7 @@ describe("reconcile", () => {
     const third = await ctx.core.reconcile();
     expect(third.seeded).toBe(false);
     expect(third.transitions).toBe(1);
-    expect(third.runs.map((run) => [run.state, run.threadId, run.starterId])).toEqual([
+    expect(third.runs.map((run) => [run.state, run.threadId, run.triggerId])).toEqual([
       ["started", "thr_1", "s1"],
       ["started", "thr_2", "s2"],
     ]);
@@ -217,10 +217,10 @@ describe("reconcile", () => {
       text: string;
       mentions: Array<Record<string, unknown>>;
     }>;
-    expect(input).toHaveLength(2);
+    expect(input).toHaveLength(1);
     expect(input[0]).toEqual({
       type: "text",
-      text: "/plan-the-work do the work",
+      text: expect.stringContaining("/plan-the-work do the work\n\nTask TFT-2 — New work"),
       mentions: [
         {
           start: 0,
@@ -237,12 +237,11 @@ describe("reconcile", () => {
         },
       ],
     });
-    expect(input[1]!.text).toContain("Task TFT-2 — New work");
-    expect(input[1]!.text).toContain("Do it");
-    expect(input[1]!.text).toContain("bb tasks show TFT-2");
-    expect(input[1]!.text).toContain("bb tasks comment TFT-2");
-    expect(input[1]!.text).not.toContain("bb tasks update TFT-2 --status");
-    expect(input[1]!.text).toContain("Do not change the task's status");
+    expect(input[0]!.text).toContain("Do it");
+    expect(input[0]!.text).toContain("bb tasks show TFT-2");
+    expect(input[0]!.text).toContain("bb tasks comment TFT-2");
+    expect(input[0]!.text).not.toContain("bb tasks update TFT-2 --status");
+    expect(input[0]!.text).toContain("Do not change the task's status");
     expect(ctx.attachCalls).toEqual([
       { taskId: "t2", threadId: "thr_1" },
       { taskId: "t2", threadId: "thr_2" },
@@ -263,11 +262,11 @@ describe("reconcile", () => {
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog", "todo", "in_progress", "done"],
-        starters: {
-          todo: [makeStarter({ id: "s_todo" })],
-          in_progress: [makeStarter({ id: "s_ip" })],
-          in_review: [makeStarter({ id: "s_review" })],
-          done: [makeStarter({ id: "s_done" })],
+        triggers: {
+          todo: [makeTrigger({ id: "s_todo" })],
+          in_progress: [makeTrigger({ id: "s_ip" })],
+          in_review: [makeTrigger({ id: "s_review" })],
+          done: [makeTrigger({ id: "s_done" })],
         },
       }),
       projects: [makeProject(), unlinked],
@@ -285,7 +284,7 @@ describe("reconcile", () => {
 
     ctx.setTaskStatus("t1", "in_progress");
     const enabledTransition = await ctx.core.reconcile();
-    expect(enabledTransition.runs.map((run) => run.starterId)).toEqual(["s_ip"]);
+    expect(enabledTransition.runs.map((run) => run.triggerId)).toEqual(["s_ip"]);
 
     ctx.setTaskStatus("t1", "in_progress");
     const unchangedStatus = await ctx.core.reconcile();
@@ -293,25 +292,25 @@ describe("reconcile", () => {
 
     ctx.setTaskStatus("t1", "done");
     const doneTransition = await ctx.core.reconcile();
-    expect(doneTransition.runs.map((run) => run.starterId)).toEqual(["s_done"]);
+    expect(doneTransition.runs.map((run) => run.triggerId)).toEqual(["s_done"]);
     expect(ctx.spawnCalls.map((call) => call.title)).toEqual([
       "TFT-1 · Plan it",
       "TFT-1 · Plan it",
     ]);
   });
 
-  it("only starts first-entry-only starters on the first entry into a status", async () => {
+  it("only starts first-entry-only triggers on the first entry into a status", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
+        triggers: {
           todo: [
-            makeStarter({
+            makeTrigger({
               id: "once",
               name: "Once",
               prompt: { text: "Once", mentions: [] },
               firstEntryOnly: true,
             }),
-            makeStarter({
+            makeTrigger({
               id: "always",
               name: "Always",
               prompt: { text: "Always", mentions: [] },
@@ -326,22 +325,71 @@ describe("reconcile", () => {
 
     ctx.setTaskStatus("t1", "todo");
     const first = await ctx.core.reconcile();
-    expect(first.runs.map((run) => run.starterId)).toEqual(["once", "always"]);
+    expect(first.runs.map((run) => run.triggerId)).toEqual(["once", "always"]);
 
     ctx.setTaskStatus("t1", "backlog");
     await ctx.core.reconcile();
     ctx.setTaskStatus("t1", "todo");
     const second = await ctx.core.reconcile();
-    expect(second.runs.map((run) => run.starterId)).toEqual(["always"]);
+    expect(second.runs.map((run) => run.triggerId)).toEqual(["always"]);
     expect(ctx.spawnCalls).toHaveLength(3);
   });
 
-  it("records a status entry even when no starter could run", async () => {
+  it("filters triggers on status transitions by the stored task type", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        enabledStatuses: ["backlog", "todo"],
+        triggers: {
+          todo: [
+            makeTrigger({
+              id: "task-plan",
+              name: "Plan",
+              taskType: "task",
+              prompt: { text: "Plan", mentions: [] },
+            }),
+            makeTrigger({
+              id: "bug-fix",
+              name: "Fix bug",
+              taskType: "bug",
+              prompt: { text: "Fix bug", mentions: [] },
+            }),
+          ],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+
+    const created = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Crash",
+      status: "backlog",
+      taskType: "bug",
+      triggerIds: [],
+    });
+    ctx.setTaskStatus(created.task.id, "todo");
+    const bugTransition = await ctx.core.reconcile();
+    expect(bugTransition.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+
+    ctx.pushTask(
+      makeTask({
+        id: "t_direct",
+        number: 2,
+        key: "TFT-2",
+        title: "Direct task",
+        status: "todo",
+        position: 2,
+      }),
+    );
+    const directTransition = await ctx.core.reconcile();
+    expect(directTransition.runs.map((run) => run.triggerId)).toEqual(["task-plan"]);
+  });
+
+  it("records a status entry even when no trigger could run", async () => {
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog"],
-        starters: {
-          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        triggers: {
+          todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
         },
       }),
       tasks: [makeTask({ id: "t1", status: "backlog" })],
@@ -355,8 +403,8 @@ describe("reconcile", () => {
     await ctx.core.saveConfig(
       makeConfig({
         enabledStatuses: ["backlog", "todo"],
-        starters: {
-          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        triggers: {
+          todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
         },
       }),
     );
@@ -370,13 +418,13 @@ describe("reconcile", () => {
 });
 
 describe("quickAdd", () => {
-  it("creates a task with checked starters only and does not double-spawn on reconcile", async () => {
+  it("creates a task with checked triggers only and does not double-spawn on reconcile", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
+        triggers: {
           todo: [
-            makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan it", mentions: [] } }),
-            makeStarter({ id: "s2", name: "Build", prompt: { text: "Build it", mentions: [] } }),
+            makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan it", mentions: [] } }),
+            makeTrigger({ id: "s2", name: "Build", prompt: { text: "Build it", mentions: [] } }),
           ],
         },
       }),
@@ -387,7 +435,7 @@ describe("quickAdd", () => {
       projectId: "tp_1",
       prompt: "Fix the checkout bug\nMore detail here",
       status: "todo",
-      starterIds: ["s2"],
+      triggerIds: ["s2"],
     });
     expect(ctx.createInputs).toEqual([
       {
@@ -397,7 +445,7 @@ describe("quickAdd", () => {
         status: "todo",
       },
     ]);
-    expect(result.runs.map((run) => [run.starterId, run.state, run.threadId])).toEqual([
+    expect(result.runs.map((run) => [run.triggerId, run.state, run.threadId])).toEqual([
       ["s2", "started", "thr_1"],
     ]);
     expect(ctx.spawnCalls).toHaveLength(1);
@@ -409,12 +457,90 @@ describe("quickAdd", () => {
     expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
   });
 
+  it("stores the chosen task type and presents it on the board", async () => {
+    const ctx = await setup();
+    await ctx.core.reconcile();
+
+    const created = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Fix the crash",
+      status: "todo",
+      taskType: "bug",
+      triggerIds: [],
+    });
+    expect(created.task).toMatchObject({ key: "TFT-1", status: "todo", taskType: "bug" });
+
+    ctx.pushTask(
+      makeTask({
+        id: "t_direct",
+        number: 2,
+        key: "TFT-2",
+        title: "Direct task",
+        status: "backlog",
+        position: 2,
+      }),
+    );
+    const board = await ctx.core.getBoard({ projectId: "tp_1" });
+    expect(board.tasks.find((task) => task.id === created.task.id)).toMatchObject({
+      taskType: "bug",
+    });
+    expect(board.tasks.find((task) => task.id === "t_direct")).toMatchObject({
+      taskType: "task",
+    });
+  });
+
+  it("only starts quick-add triggers matching the task type", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        triggers: {
+          todo: [
+            makeTrigger({
+              id: "task-plan",
+              name: "Plan",
+              taskType: "task",
+              prompt: { text: "Plan", mentions: [] },
+            }),
+            makeTrigger({
+              id: "bug-fix",
+              name: "Fix bug",
+              taskType: "bug",
+              prompt: { text: "Fix bug", mentions: [] },
+            }),
+          ],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+
+    await expect(
+      ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Crash",
+        status: "todo",
+        taskType: "bug",
+        triggerIds: ["task-plan"],
+      }),
+    ).rejects.toThrow("no longer configured");
+    expect(ctx.createInputs).toHaveLength(0);
+
+    const created = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Crash",
+      status: "todo",
+      taskType: "bug",
+      triggerIds: ["bug-fix"],
+    });
+    expect(created.task.taskType).toBe("bug");
+    expect(created.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+    expect(ctx.spawnCalls).toHaveLength(1);
+  });
+
   it("counts quick-add as the task's first entry into its initial status", async () => {
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog", "todo"],
-        starters: {
-          todo: [makeStarter({ id: "once", name: "Once", firstEntryOnly: true })],
+        triggers: {
+          todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
         },
       }),
     });
@@ -424,9 +550,9 @@ describe("quickAdd", () => {
       projectId: "tp_1",
       prompt: "Do work",
       status: "todo",
-      starterIds: ["once"],
+      triggerIds: ["once"],
     });
-    expect(created.runs.map((run) => run.starterId)).toEqual(["once"]);
+    expect(created.runs.map((run) => run.triggerId)).toEqual(["once"]);
 
     await ctx.core.moveTask({ taskId: created.task.id, status: "backlog" });
     const back = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
@@ -434,14 +560,14 @@ describe("quickAdd", () => {
     expect(ctx.spawnCalls).toHaveLength(1);
   });
 
-  it("rejects disabled statuses, unknown starters, and unlinked starter projects", async () => {
+  it("rejects disabled statuses, unknown triggers, and unlinked trigger projects", async () => {
     const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog", "todo"],
-        starters: {
-          todo: [makeStarter({ id: "s1" })],
-          canceled: [makeStarter({ id: "s_canceled" })],
+        triggers: {
+          todo: [makeTrigger({ id: "s1" })],
+          canceled: [makeTrigger({ id: "s_canceled" })],
         },
       }),
       projects: [makeProject(), unlinked],
@@ -452,7 +578,7 @@ describe("quickAdd", () => {
         projectId: "tp_1",
         prompt: "Do work",
         status: "canceled",
-        starterIds: [],
+        triggerIds: [],
       }),
     ).rejects.toThrow("not enabled");
 
@@ -461,7 +587,7 @@ describe("quickAdd", () => {
         projectId: "tp_1",
         prompt: "Do work",
         status: "todo",
-        starterIds: ["missing"],
+        triggerIds: ["missing"],
       }),
     ).rejects.toThrow("no longer configured");
 
@@ -470,34 +596,34 @@ describe("quickAdd", () => {
         projectId: "tp_2",
         prompt: "Do work",
         status: "todo",
-        starterIds: ["s1"],
+        triggerIds: ["s1"],
       }),
     ).rejects.toThrow("Link this Tasks project to a BB project");
 
     expect(ctx.createInputs).toHaveLength(0);
   });
 
-  it("still creates a task for an unlinked project with no starters selected", async () => {
+  it("still creates a task for an unlinked project with no triggers selected", async () => {
     const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
     const ctx = await setup({ projects: [unlinked] });
     const result = await ctx.core.quickAdd({
       projectId: "tp_2",
       prompt: "Write docs",
       status: "backlog",
-      starterIds: [],
+      triggerIds: [],
     });
     expect(result.task).toMatchObject({ key: "UNL-1", status: "backlog" });
     expect(result.runs).toEqual([]);
     expect(ctx.spawnCalls).toHaveLength(0);
   });
 
-  it("records spawn failures per starter and treats attach failures as non-fatal", async () => {
+  it("records spawn failures per trigger and treats attach failures as non-fatal", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
+        triggers: {
           todo: [
-            makeStarter({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } }),
-            makeStarter({ id: "s2", name: "Broken", prompt: { text: "Broken", mentions: [] } }),
+            makeTrigger({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } }),
+            makeTrigger({ id: "s2", name: "Broken", prompt: { text: "Broken", mentions: [] } }),
           ],
         },
       }),
@@ -510,9 +636,9 @@ describe("quickAdd", () => {
       projectId: "tp_1",
       prompt: "Do work",
       status: "todo",
-      starterIds: ["s1", "s2"],
+      triggerIds: ["s1", "s2"],
     });
-    expect(result.runs.map((run) => [run.starterName, run.state, run.threadId, run.error])).toEqual([
+    expect(result.runs.map((run) => [run.triggerName, run.state, run.threadId, run.error])).toEqual([
       ["Good", "started", "thr_1", null],
       ["Broken", "failed", null, "provider unavailable"],
     ]);
@@ -520,8 +646,8 @@ describe("quickAdd", () => {
 
     const ctx2 = await setup({
       config: makeConfig({
-        starters: {
-          todo: [makeStarter({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } })],
+        triggers: {
+          todo: [makeTrigger({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } })],
         },
       }),
     });
@@ -530,7 +656,7 @@ describe("quickAdd", () => {
       projectId: "tp_1",
       prompt: "Do work",
       status: "todo",
-      starterIds: ["s1"],
+      triggerIds: ["s1"],
     });
     expect(attached.runs).toMatchObject([{ state: "started", threadId: "thr_1", error: null }]);
     expect(
@@ -543,8 +669,8 @@ describe("quickAdd", () => {
   it("serializes with reconcile so concurrent work does not double-spawn", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
-          todo: [makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+        triggers: {
+          todo: [makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
         },
       }),
     });
@@ -554,7 +680,7 @@ describe("quickAdd", () => {
         projectId: "tp_1",
         prompt: "Do work",
         status: "todo",
-        starterIds: ["s1"],
+        triggerIds: ["s1"],
       }),
       ctx.core.reconcile(),
     ]);
@@ -565,14 +691,14 @@ describe("quickAdd", () => {
 });
 
 describe("moveTask", () => {
-  it("moves via Tasks, starts enabled starters once, and skips disabled or unlinked targets", async () => {
+  it("moves via Tasks, starts enabled triggers once, and skips disabled or unlinked targets", async () => {
     const unlinked = makeProject({ id: "tp_2", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null });
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog", "todo", "in_progress", "done"],
-        starters: {
-          in_progress: [makeStarter({ id: "s_ip" })],
-          canceled: [makeStarter({ id: "s_canceled" })],
+        triggers: {
+          in_progress: [makeTrigger({ id: "s_ip" })],
+          canceled: [makeTrigger({ id: "s_canceled" })],
         },
       }),
       projects: [makeProject(), unlinked],
@@ -588,7 +714,7 @@ describe("moveTask", () => {
       { taskId: "t1", status: "in_progress", authorName: "Thin Factory" },
     ]);
     expect(moved.task).toMatchObject({ id: "t1", status: "in_progress" });
-    expect(moved.runs.map((run) => [run.starterId, run.state])).toEqual([["s_ip", "started"]]);
+    expect(moved.runs.map((run) => [run.triggerId, run.state])).toEqual([["s_ip", "started"]]);
     expect(ctx.spawnCalls).toHaveLength(1);
 
     const same = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
@@ -608,6 +734,56 @@ describe("moveTask", () => {
     expect(ctx.spawnCalls).toHaveLength(1);
   });
 
+  it("filters moved task triggers by the task's stored type", async () => {
+    const ctx = await setup({
+      config: makeConfig({
+        triggers: {
+          todo: [
+            makeTrigger({
+              id: "task-plan",
+              name: "Plan",
+              taskType: "task",
+              prompt: { text: "Plan", mentions: [] },
+            }),
+            makeTrigger({
+              id: "bug-fix",
+              name: "Fix bug",
+              taskType: "bug",
+              prompt: { text: "Fix bug", mentions: [] },
+            }),
+          ],
+        },
+      }),
+    });
+    await ctx.core.reconcile();
+
+    const created = await ctx.core.quickAdd({
+      projectId: "tp_1",
+      prompt: "Crash",
+      status: "backlog",
+      taskType: "bug",
+      triggerIds: [],
+    });
+    const moved = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
+    expect(moved.task).toMatchObject({ id: created.task.id, taskType: "bug", status: "todo" });
+    expect(moved.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+
+    ctx.pushTask(
+      makeTask({
+        id: "t_direct",
+        number: 2,
+        key: "TFT-2",
+        title: "Direct task",
+        status: "backlog",
+        position: 2,
+      }),
+    );
+    await ctx.core.reconcile();
+    const movedDirect = await ctx.core.moveTask({ taskId: "t_direct", status: "todo" });
+    expect(movedDirect.task.taskType).toBe("task");
+    expect(movedDirect.runs.map((run) => run.triggerId)).toEqual(["task-plan"]);
+  });
+
   it("rejects an unknown task", async () => {
     const ctx = await setup();
     await expect(ctx.core.moveTask({ taskId: "missing", status: "done" })).rejects.toThrow(
@@ -615,19 +791,19 @@ describe("moveTask", () => {
     );
   });
 
-  it("respects first-entry-only starters when moving tasks", async () => {
+  it("respects first-entry-only triggers when moving tasks", async () => {
     const ctx = await setup({
       config: makeConfig({
         enabledStatuses: ["backlog", "todo", "in_progress"],
-        starters: {
+        triggers: {
           in_progress: [
-            makeStarter({
+            makeTrigger({
               id: "once",
               name: "Once",
               prompt: { text: "Once", mentions: [] },
               firstEntryOnly: true,
             }),
-            makeStarter({
+            makeTrigger({
               id: "always",
               name: "Always",
               prompt: { text: "Always", mentions: [] },
@@ -641,11 +817,11 @@ describe("moveTask", () => {
     await ctx.core.reconcile();
 
     const first = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
-    expect(first.runs.map((run) => run.starterId)).toEqual(["once", "always"]);
+    expect(first.runs.map((run) => run.triggerId)).toEqual(["once", "always"]);
 
     await ctx.core.moveTask({ taskId: "t1", status: "todo" });
     const second = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
-    expect(second.runs.map((run) => run.starterId)).toEqual(["always"]);
+    expect(second.runs.map((run) => run.triggerId)).toEqual(["always"]);
     expect(ctx.spawnCalls).toHaveLength(3);
   });
 });
@@ -655,12 +831,12 @@ describe("config", () => {
     const ctx = await setup();
     const initial = await ctx.core.getConfig();
     expect(initial.enabledStatuses).toEqual([...TASK_STATUSES]);
-    expect(initial.starters.todo).toEqual([]);
+    expect(initial.triggers.todo).toEqual([]);
     expect(initial.defaults).toMatchObject({ providerId: "", model: "", permissionMode: "auto" });
 
     const config = makeConfig({
       enabledStatuses: ["todo", "done"],
-      starters: { todo: [makeStarter({ id: "s1" })] },
+      triggers: { todo: [makeTrigger({ id: "s1" })] },
     });
     await ctx.core.saveConfig(config);
     const reloaded = createCore(ctx.host.bb);
@@ -677,20 +853,38 @@ describe("config", () => {
     const legacy = JSON.parse(
       JSON.stringify(
         makeConfig({
-          starters: {
-            todo: [makeStarter({ id: "s1" })],
+          triggers: {
+            todo: [makeTrigger({ id: "s1" })],
           },
         }),
       ),
-    ) as { starters: { todo: Array<{ firstEntryOnly?: boolean }> } };
-    delete legacy.starters.todo[0]!.firstEntryOnly;
+    ) as { triggers: { todo: Array<{ firstEntryOnly?: boolean }> } };
+    delete legacy.triggers.todo[0]!.firstEntryOnly;
     await ctx.host.bb.storage.kv.set("config", legacy);
 
     const loaded = await ctx.core.getConfig();
-    expect(loaded.starters.todo[0]).toMatchObject({ id: "s1", firstEntryOnly: true });
+    expect(loaded.triggers.todo[0]).toMatchObject({ id: "s1", firstEntryOnly: true });
   });
 
-  it("validates enabled statuses, starter prompts, mentions, and defaults", async () => {
+  it("defaults trigger task type to task for stored configs from before the attribute", async () => {
+    const ctx = await setup();
+    const legacy = JSON.parse(
+      JSON.stringify(
+        makeConfig({
+          triggers: {
+            todo: [makeTrigger({ id: "s1" })],
+          },
+        }),
+      ),
+    ) as { triggers: { todo: Array<{ taskType?: string }> } };
+    delete legacy.triggers.todo[0]!.taskType;
+    await ctx.host.bb.storage.kv.set("config", legacy);
+
+    const loaded = await ctx.core.getConfig();
+    expect(loaded.triggers.todo[0]).toMatchObject({ id: "s1", taskType: "task" });
+  });
+
+  it("validates enabled statuses, trigger prompts, mentions, and defaults", async () => {
     const ctx = await setup();
 
     await expect(
@@ -708,9 +902,9 @@ describe("config", () => {
     await expect(
       ctx.core.saveConfig(
         makeConfig({
-          starters: {
+          triggers: {
             backlog: [
-              makeStarter({
+              makeTrigger({
                 id: "s1",
                 prompt: { text: "   ", mentions: [] },
               }),
@@ -718,14 +912,14 @@ describe("config", () => {
           },
         }),
       ),
-    ).rejects.toThrow(/Starter prompt cannot be empty/);
+    ).rejects.toThrow(/Trigger prompt cannot be empty/);
 
     await expect(
       ctx.core.saveConfig(
         makeConfig({
-          starters: {
+          triggers: {
             backlog: [
-              makeStarter({
+              makeTrigger({
                 id: "s1",
                 prompt: {
                   text: "do /plan-the-work",
@@ -756,7 +950,7 @@ describe("config", () => {
       ctx.core.saveConfig(
         makeConfig({
           defaults: { providerId: "", model: "" },
-          starters: { backlog: [makeStarter({ id: "s1" })] },
+          triggers: { backlog: [makeTrigger({ id: "s1" })] },
         }),
       ),
     ).rejects.toThrow(/Choose a default provider and model/);
@@ -766,9 +960,9 @@ describe("config", () => {
         makeConfig({
           enabledStatuses: ["todo"],
           defaults: { providerId: "", model: "" },
-          starters: {
+          triggers: {
             done: [
-              makeStarter({
+              makeTrigger({
                 id: "hidden",
                 prompt: { text: "", mentions: [] },
               }),
@@ -799,8 +993,8 @@ describe("getBoard", () => {
   it("selects the matching linked project and includes task runs", async () => {
     const ctx = await setup({
       config: makeConfig({
-        starters: {
-          todo: [makeStarter({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+        triggers: {
+          todo: [makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
         },
       }),
       projects: [
@@ -814,7 +1008,7 @@ describe("getBoard", () => {
       projectId: "tp_1",
       prompt: "Do work",
       status: "todo",
-      starterIds: ["s1"],
+      triggerIds: ["s1"],
     });
 
     const preferred = await ctx.core.getBoard({
@@ -828,7 +1022,7 @@ describe("getBoard", () => {
       id: added.task.id,
       key: "TFT-1",
       status: "todo",
-      runs: [{ starterId: "s1", state: "started", threadId: "thr_1" }],
+      runs: [{ triggerId: "s1", state: "started", threadId: "thr_1" }],
     });
 
     const fallback = await ctx.core.getBoard({ projectId: null });

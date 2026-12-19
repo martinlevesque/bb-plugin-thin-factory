@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { BoardRun, Starter, ThinFactoryConfig } from "./shared";
-import { clipText, errorMessage, starterDisplayName } from "./shared";
+import type { BoardRun, ThinFactoryConfig, Trigger } from "./shared";
+import { clipText, errorMessage, triggerDisplayName } from "./shared";
 import type { TaskStore } from "./store";
 import type { TasksClient, TasksTask } from "./tasks";
 
@@ -22,28 +22,30 @@ export function buildTaskContext(
   return parts.join("\n\n");
 }
 
-export interface SpawnStarterArgs {
+export interface SpawnTriggerArgs {
   bb: BbPluginApi;
   tasks: TasksClient;
   store: TaskStore;
   config: Pick<ThinFactoryConfig, "defaults">;
   bbProjectId: string;
   task: TasksTask;
-  starter: Starter;
+  trigger: Trigger;
   now?: () => number;
 }
 
-export async function spawnStarter(args: SpawnStarterArgs): Promise<BoardRun> {
-  const { bb, tasks, store, config, bbProjectId, task, starter } = args;
+export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
+  const { bb, tasks, store, config, bbProjectId, task, trigger } = args;
   const now = args.now ?? Date.now;
   const createdAt = now();
-  const starterName = starterDisplayName(starter);
+  const triggerName = triggerDisplayName(trigger);
   const defaults = config.defaults;
   let threadId: string | null = null;
   let state: "started" | "failed" = "failed";
   let error: string | null = null;
 
   try {
+    const promptText = trigger.prompt.text.trimEnd();
+    const taskContext = buildTaskContext(task);
     const spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0] = {
       projectId: bbProjectId,
       environment: { type: "project-default" },
@@ -51,18 +53,17 @@ export async function spawnStarter(args: SpawnStarterArgs): Promise<BoardRun> {
       model: defaults.model,
       reasoningLevel: defaults.reasoningLevel,
       permissionMode: defaults.permissionMode,
-      title: clipText(`${task.key} · ${starterName}`, 120),
+      title: clipText(`${task.key} · ${triggerName}`, 120),
       input: [
         {
           type: "text",
-          text: starter.prompt.text,
-          mentions: starter.prompt.mentions.map((mention) => ({
+          text: `${promptText}\n\n${taskContext}`,
+          mentions: trigger.prompt.mentions.map((mention) => ({
             start: mention.start,
             end: mention.end,
             resource: { ...mention.resource },
           })),
         },
-        { type: "text", text: buildTaskContext(task), mentions: [] },
       ],
     };
     if (defaults.serviceTier !== undefined && defaults.serviceTier !== "") {
@@ -80,7 +81,7 @@ export async function spawnStarter(args: SpawnStarterArgs): Promise<BoardRun> {
     }
   } catch (cause) {
     error = errorMessage(cause).slice(0, 2000);
-    bb.log.warn(`could not start "${starterName}" for ${task.key}: ${error}`);
+    bb.log.warn(`could not start "${triggerName}" for ${task.key}: ${error}`);
   }
 
   const run: BoardRun = {
@@ -89,8 +90,8 @@ export async function spawnStarter(args: SpawnStarterArgs): Promise<BoardRun> {
     taskKey: task.key,
     taskTitle: task.title,
     taskStatus: task.status,
-    starterId: starter.id,
-    starterName,
+    triggerId: trigger.id,
+    triggerName,
     threadId,
     state,
     error,

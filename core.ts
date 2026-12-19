@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { configSchema } from "./contract";
-import { spawnStarter } from "./spawn";
+import { spawnTrigger } from "./spawn";
 import {
+  DEFAULT_TASK_TYPE,
   defaultConfig,
   errorMessage,
   isDefaultsReady,
@@ -15,7 +16,9 @@ import {
   type SkillOption,
   type TaskStatus,
   type TaskSummary,
+  type TaskType,
   type ThinFactoryConfig,
+  type Trigger,
 } from "./shared";
 import { openStore } from "./store";
 import { createTasksClient, type TasksTask } from "./tasks";
@@ -29,7 +32,8 @@ export interface QuickAddArgs {
   projectId: string;
   prompt: string;
   status: TaskStatus;
-  starterIds: string[];
+  taskType?: TaskType;
+  triggerIds: string[];
 }
 
 export interface MoveTaskArgs {
@@ -88,8 +92,18 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function summarizeTask(task: Pick<TasksTask, "id" | "key" | "title" | "status">): TaskSummary {
-  return { id: task.id, key: task.key, title: task.title, status: task.status };
+function summarizeTask(
+  task: Pick<TasksTask, "id" | "key" | "title" | "status">,
+  taskType: TaskType,
+): TaskSummary {
+  return { id: task.id, key: task.key, title: task.title, status: task.status, taskType };
+}
+
+function triggersForTaskType(
+  triggers: readonly Trigger[],
+  taskType: TaskType,
+): Trigger[] {
+  return triggers.filter((trigger) => trigger.taskType === taskType);
 }
 
 function tasksSignature(tasks: readonly TasksTask[]): string {
@@ -179,26 +193,28 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const projectById = new Map(projectList.map((project) => [project.id, project]));
       const enabled = new Set(config.enabledStatuses);
       const defaultsReady = isDefaultsReady(config.defaults);
+      const taskTypes = store.loadTaskTypes();
 
       for (const task of transitions) {
         const firstEntry = store.recordStatusEntry(task.id, task.status, timestamp);
         if (!enabled.has(task.status)) continue;
-        const starters = config.starters[task.status];
-        if (starters.length === 0 || !defaultsReady) continue;
+        const taskType = taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
+        const triggers = triggersForTaskType(config.triggers[task.status], taskType);
+        if (triggers.length === 0 || !defaultsReady) continue;
         const project = projectById.get(task.projectId);
         const linkedBbProjectId = project?.linkedBbProjectId ?? null;
         if (linkedBbProjectId === null) continue;
-        for (const starter of starters) {
-          if (starter.firstEntryOnly && !firstEntry) continue;
+        for (const trigger of triggers) {
+          if (trigger.firstEntryOnly && !firstEntry) continue;
           runs.push(
-            await spawnStarter({
+            await spawnTrigger({
               bb,
               tasks,
               store,
               config,
               bbProjectId: linkedBbProjectId,
               task,
-              starter,
+              trigger,
               now,
             }),
           );
@@ -223,16 +239,17 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (!config.enabledStatuses.includes(input.status)) {
         throw new Error("That status is not enabled in Thin Factory settings.");
       }
-      const starters = config.starters[input.status];
-      const requestedIds = new Set(input.starterIds);
-      for (const starterId of requestedIds) {
-        if (!starters.some((starter) => starter.id === starterId)) {
+      const taskType = input.taskType ?? DEFAULT_TASK_TYPE;
+      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
+      const requestedIds = new Set(input.triggerIds);
+      for (const triggerId of requestedIds) {
+        if (!triggers.some((trigger) => trigger.id === triggerId)) {
           throw new Error(
-            "One of the selected initial threads is no longer configured. Refresh and try again.",
+            "One of the selected triggers is no longer configured. Refresh and try again.",
           );
         }
       }
-      const selected = starters.filter((starter) => requestedIds.has(starter.id));
+      const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
       const title = taskTitleFromPrompt(input.prompt);
       if (title === null) throw new Error("Write a task prompt first.");
       const linkedBbProjectId = project.linkedBbProjectId;
@@ -257,26 +274,27 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       });
       store.upsertTaskState(task, now());
       store.recordStatusEntry(task.id, task.status, now());
+      store.setTaskType(task.id, taskType);
 
       const runs: BoardRun[] = [];
       if (selected.length > 0 && linkedBbProjectId !== null) {
-        for (const starter of selected) {
+        for (const trigger of selected) {
           runs.push(
-            await spawnStarter({
+            await spawnTrigger({
               bb,
               tasks,
               store,
               config,
               bbProjectId: linkedBbProjectId,
               task,
-              starter,
+              trigger,
               now,
             }),
           );
         }
       }
       bb.realtime.publish("board-changed", { projectId: task.projectId });
-      return { task: summarizeTask(task), runs };
+      return { task: summarizeTask(task, taskType), runs };
     });
 
   const moveTask = (input: MoveTaskArgs) =>
@@ -284,9 +302,10 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const config = await readConfig();
       const current = await tasks.getTask(input.taskId);
       if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       if (current.status === input.status) {
         store.upsertTaskState(current, now());
-        return { task: summarizeTask(current), runs: [] };
+        return { task: summarizeTask(current, taskType), runs: [] };
       }
 
       const updated = await tasks.updateTask({
@@ -299,27 +318,27 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const firstEntry = store.recordStatusEntry(updated.id, updated.status, entryTimestamp);
 
       const runs: BoardRun[] = [];
-      const starters = config.starters[input.status];
+      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
       if (
         config.enabledStatuses.includes(input.status) &&
-        starters.length > 0 &&
+        triggers.length > 0 &&
         isDefaultsReady(config.defaults)
       ) {
         const projectList = await tasks.listProjects();
         const project = projectList.find((entry) => entry.id === updated.projectId);
         const linkedBbProjectId = project?.linkedBbProjectId ?? null;
         if (linkedBbProjectId !== null) {
-          for (const starter of starters) {
-            if (starter.firstEntryOnly && !firstEntry) continue;
+          for (const trigger of triggers) {
+            if (trigger.firstEntryOnly && !firstEntry) continue;
             runs.push(
-              await spawnStarter({
+              await spawnTrigger({
                 bb,
                 tasks,
                 store,
                 config,
                 bbProjectId: linkedBbProjectId,
                 task: updated,
-                starter,
+                trigger,
                 now,
               }),
             );
@@ -327,7 +346,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         }
       }
       bb.realtime.publish("board-changed", { projectId: updated.projectId });
-      return { task: summarizeTask(updated), runs };
+      return { task: summarizeTask(updated, taskType), runs };
     });
 
   const getBoard = (input: BoardGetArgs) =>
@@ -363,6 +382,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
       const taskList =
         selectedProjectId === null ? [] : await tasks.listAllTasks(selectedProjectId);
+      const taskTypes = store.loadTaskTypes();
       const runsByTask = new Map<string, BoardRun[]>();
       for (const run of store.listRuns()) {
         const existing = runsByTask.get(run.taskId);
@@ -375,6 +395,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         key: task.key,
         title: task.title,
         status: task.status,
+        taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
         createdAt: task.createdAt,
         updatedAt: task.updatedAt,
         runs: runsByTask.get(task.id) ?? [],

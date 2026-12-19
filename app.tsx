@@ -17,24 +17,29 @@ import type {
 } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./contract";
 import {
+  DEFAULT_TASK_TYPE,
   STATUS_LABELS,
   TASK_STATUSES,
+  TASK_TYPES,
+  TASK_TYPE_COLORS,
+  TASK_TYPE_LABELS,
   addSkillMention,
   clipText,
-  createStarterId,
+  createTriggerId,
   enabledStatusesInOrder,
   errorMessage,
   isDefaultsReady,
   reconcilePromptMentions,
   removeSkillMention,
-  starterDisplayName,
+  triggerDisplayName,
   taskTitleFromPrompt,
   type BoardData,
   type BoardRun,
   type BoardTask,
   type SkillOption,
-  type Starter,
   type TaskStatus,
+  type TaskType,
+  type Trigger,
   type ThinFactoryConfig,
   type ThreadDefaults,
 } from "./shared";
@@ -98,6 +103,84 @@ const BUSY_THREAD_STATUSES = new Set([
   "waiting-for-host",
 ]);
 
+const TASK_TYPE_ICONS: Record<TaskType, ReactNode> = {
+  task: (
+    <>
+      <path d="M21 10.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12.5" />
+      <path d="m9 11 3 3L22 4" />
+    </>
+  ),
+  bug: (
+    <>
+      <path d="m8 2 1.88 1.88" />
+      <path d="M14.12 3.88 16 2" />
+      <path d="M9 7.13v-1a3 3 0 1 1 6 0v1" />
+      <path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6Z" />
+      <path d="M12 20v-9" />
+      <path d="M6.53 9C4.6 8.8 3 7.1 3 5" />
+      <path d="M6 13H2" />
+      <path d="M3 21c0-2.1 1.7-3.9 3.8-4" />
+      <path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" />
+      <path d="M22 13h-4" />
+      <path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />
+    </>
+  ),
+  pr_review: (
+    <>
+      <circle cx="18" cy="18" r="3" />
+      <circle cx="6" cy="6" r="3" />
+      <path d="M13 6h3a2 2 0 0 1 2 2v7" />
+      <path d="M6 9v12" />
+    </>
+  ),
+  research: (
+    <>
+      <circle cx="11" cy="11" r="8" />
+      <path d="m21 21-4.3-4.3" />
+    </>
+  ),
+};
+
+function TaskTypeGlyph({
+  taskType,
+  className = "h-3.5 w-3.5",
+}: {
+  taskType: TaskType;
+  className?: string;
+}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={`shrink-0 ${className}`}
+    >
+      {TASK_TYPE_ICONS[taskType]}
+    </svg>
+  );
+}
+
+function TaskTypeBadge({ taskType }: { taskType: TaskType }) {
+  const label = TASK_TYPE_LABELS[taskType];
+  return (
+    <span
+      role="img"
+      aria-label={`${label} task type`}
+      title={label}
+      data-task-type={taskType}
+      className="inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[10px] font-medium leading-none"
+      style={{ color: TASK_TYPE_COLORS[taskType], borderColor: TASK_TYPE_COLORS[taskType] }}
+    >
+      <TaskTypeGlyph taskType={taskType} className="h-3 w-3" />
+      <span>{label}</span>
+    </span>
+  );
+}
+
 function resolveRunThreadStatus(
   run: BoardRun,
   threadState: ExperimentalThreadState,
@@ -155,13 +238,13 @@ function RunChip({
     return (
       <button
         type="button"
-        aria-label={`Open thread ${run.starterName} for ${taskKey}`}
-        title={`Open thread: ${run.starterName} · ${statusLabel}`}
+        aria-label={`Open thread ${run.triggerName} for ${taskKey}`}
+        title={`Open thread: ${run.triggerName} · ${statusLabel}`}
         className="inline-flex max-w-full items-center gap-1.5 rounded border border-border px-1.5 py-0.5 text-left text-xs hover:bg-state-hover"
         onClick={() => onOpenThread(run.threadId!)}
       >
         <RunStatusIcon status={status} />
-        <span className="min-w-0 truncate">{run.starterName}</span>
+        <span className="min-w-0 truncate">{run.triggerName}</span>
       </button>
     );
   }
@@ -172,7 +255,7 @@ function RunChip({
       className="inline-flex max-w-full items-center gap-1.5 rounded border border-destructive/40 px-1.5 py-0.5 text-xs text-destructive"
     >
       <RunStatusIcon status={status} />
-      <span className="min-w-0 truncate">{run.starterName}: failed</span>
+      <span className="min-w-0 truncate">{run.triggerName}: failed</span>
     </span>
   );
 }
@@ -200,7 +283,8 @@ function ThinFactoryPage() {
   const [voiceActive, setVoiceActive] = useState(false);
   const [creating, setCreating] = useState(false);
   const [initialStatus, setInitialStatus] = useState<TaskStatus>("backlog");
-  const [checkedStarters, setCheckedStarters] = useState<Set<string>>(() => new Set());
+  const [initialTaskType, setInitialTaskType] = useState<TaskType>(DEFAULT_TASK_TYPE);
+  const [checkedTriggers, setCheckedTriggers] = useState<Set<string>>(() => new Set());
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -273,24 +357,32 @@ function ThinFactoryPage() {
   }, [config, enabledStatuses, initialStatus]);
 
   useEffect(() => {
-    const starters = config?.starters[initialStatus] ?? [];
-    setCheckedStarters(new Set(starters.map((starter) => starter.id)));
-  }, [config, initialStatus]);
+    const triggers = (config?.triggers[initialStatus] ?? []).filter(
+      (trigger) => trigger.taskType === initialTaskType,
+    );
+    setCheckedTriggers(new Set(triggers.map((trigger) => trigger.id)));
+  }, [config, initialStatus, initialTaskType]);
 
   const selectedProject =
     board?.projects.find((project) => project.id === selectedProjectId) ?? null;
   const linked = selectedProject?.linkedBbProjectId !== null && selectedProject !== null;
   const defaultsReady = config !== null && isDefaultsReady(config.defaults);
-  const startersForStatus = config?.starters[initialStatus] ?? [];
+  const triggersForStatus = useMemo(
+    () =>
+      (config?.triggers[initialStatus] ?? []).filter(
+        (trigger) => trigger.taskType === initialTaskType,
+      ),
+    [config, initialStatus, initialTaskType],
+  );
   const canStart = linked && defaultsReady;
-  const selectedStarterIds = useMemo(
+  const selectedTriggerIds = useMemo(
     () =>
       canStart
-        ? startersForStatus
-            .filter((starter) => checkedStarters.has(starter.id))
-            .map((starter) => starter.id)
+        ? triggersForStatus
+            .filter((trigger) => checkedTriggers.has(trigger.id))
+            .map((trigger) => trigger.id)
         : [],
-    [canStart, startersForStatus, checkedStarters],
+    [canStart, triggersForStatus, checkedTriggers],
   );
   const statusValue = enabledStatuses.includes(initialStatus)
     ? initialStatus
@@ -315,7 +407,8 @@ function ThinFactoryPage() {
         projectId,
         prompt: promptText,
         status: initialStatus,
-        starterIds: selectedStarterIds,
+        taskType: initialTaskType,
+        triggerIds: selectedTriggerIds,
       });
       setPromptText("");
       setVoiceActive(false);
@@ -335,8 +428,18 @@ function ThinFactoryPage() {
 
   const selectStatus = (next: TaskStatus) => {
     setInitialStatus(next);
-    const starters = config?.starters[next] ?? [];
-    setCheckedStarters(new Set(starters.map((starter) => starter.id)));
+    const triggers = (config?.triggers[next] ?? []).filter(
+      (trigger) => trigger.taskType === initialTaskType,
+    );
+    setCheckedTriggers(new Set(triggers.map((trigger) => trigger.id)));
+  };
+
+  const selectTaskType = (next: TaskType) => {
+    setInitialTaskType(next);
+    const triggers = (config?.triggers[initialStatus] ?? []).filter(
+      (trigger) => trigger.taskType === next,
+    );
+    setCheckedTriggers(new Set(triggers.map((trigger) => trigger.id)));
   };
 
   const selectProject = (nextId: string) => {
@@ -370,7 +473,7 @@ function ThinFactoryPage() {
     <PageFrame wide>
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">
-          Add a task, then let its initial threads start it.
+          Add a task, then let its triggers start it.
         </p>
         <button type="button" className={SECONDARY_BUTTON} onClick={openSettings}>
           Settings
@@ -451,29 +554,50 @@ function ThinFactoryPage() {
               </option>
             ))}
           </select>
-          {startersForStatus.length > 0 ? (
+          <select
+            aria-label="Task type"
+            value={initialTaskType}
+            onChange={(event) => selectTaskType(event.target.value as TaskType)}
+            className={SELECT_CLASS}
+          >
+            {TASK_TYPES.map((taskType) => (
+              <option key={taskType} value={taskType}>
+                {TASK_TYPE_LABELS[taskType]}
+              </option>
+            ))}
+          </select>
+          {triggersForStatus.length > 0 ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              {startersForStatus.map((starter) => (
+              {triggersForStatus.map((trigger) => (
                 <label
-                  key={starter.id}
+                  key={trigger.id}
                   className="inline-flex items-center gap-1.5 rounded border border-border px-2 py-1 text-xs"
                 >
                   <input
                     type="checkbox"
-                    checked={checkedStarters.has(starter.id)}
+                    checked={checkedTriggers.has(trigger.id)}
                     disabled={!canStart || creating}
                     onChange={(event) => {
                       const checked = event.target.checked;
-                      setCheckedStarters((current) => {
+                      setCheckedTriggers((current) => {
                         const next = new Set(current);
-                        if (checked) next.add(starter.id);
-                        else next.delete(starter.id);
+                        if (checked) next.add(trigger.id);
+                        else next.delete(trigger.id);
                         return next;
                       });
                     }}
                     className="h-3.5 w-3.5 accent-primary"
                   />
-                  {starterDisplayName(starter)}
+                  <span
+                    aria-hidden="true"
+                    title={TASK_TYPE_LABELS[trigger.taskType]}
+                    data-task-type={trigger.taskType}
+                    style={{ color: TASK_TYPE_COLORS[trigger.taskType] }}
+                    className="inline-flex shrink-0"
+                  >
+                    <TaskTypeGlyph taskType={trigger.taskType} className="h-3 w-3" />
+                  </span>
+                  {triggerDisplayName(trigger)}
                 </label>
               ))}
             </div>
@@ -493,7 +617,7 @@ function ThinFactoryPage() {
         </div>
         {selectedProject !== null && !linked ? (
           <p className="text-xs text-muted-foreground">
-            Link this Tasks project to a BB project in Tasks to run initial threads.
+            Link this Tasks project to a BB project in Tasks to run triggers.
           </p>
         ) : config !== null && !defaultsReady ? (
           <p className="text-xs text-muted-foreground">
@@ -548,10 +672,11 @@ function ThinFactoryPage() {
                               key={task.id}
                               className="space-y-1.5 rounded-md border border-border p-2"
                             >
-                              <div className="flex items-baseline gap-1.5">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="shrink-0 font-mono text-xs text-muted-foreground">
                                   {task.key}
                                 </span>
+                                <TaskTypeBadge taskType={task.taskType} />
                                 <span className="min-w-0 break-words text-sm font-medium">
                                   {task.title}
                                 </span>
@@ -602,60 +727,83 @@ function ThinFactoryPage() {
   );
 }
 
-function StarterEditor({
+function TriggerEditor({
   statusLabel,
   index,
-  starter,
+  trigger,
   skills,
   onChange,
   onRemove,
 }: {
   statusLabel: string;
   index: number;
-  starter: Starter;
+  trigger: Trigger;
   skills: SkillOption[] | null;
-  onChange: (next: Starter) => void;
+  onChange: (next: Trigger) => void;
   onRemove: () => void;
 }) {
   const validMentions = useMemo(
-    () => reconcilePromptMentions(starter.prompt.text, starter.prompt.mentions),
-    [starter.prompt],
+    () => reconcilePromptMentions(trigger.prompt.text, trigger.prompt.mentions),
+    [trigger.prompt],
   );
   const skillValue = (skill: SkillOption) => `${skill.origin}:${skill.name}`;
   const handleAddSkill = (value: string) => {
     if (value === "") return;
     const skill = skills?.find((entry) => skillValue(entry) === value);
     if (skill === undefined) return;
-    onChange({ ...starter, prompt: addSkillMention(starter.prompt, skill) });
+    onChange({ ...trigger, prompt: addSkillMention(trigger.prompt, skill) });
   };
 
   return (
     <div className="space-y-1.5 rounded-md border border-border p-2">
       <div className="flex items-center gap-1.5">
+        <span
+          aria-hidden="true"
+          style={{ color: TASK_TYPE_COLORS[trigger.taskType] }}
+          className="inline-flex shrink-0"
+        >
+          <TaskTypeGlyph taskType={trigger.taskType} />
+        </span>
+        <select
+          aria-label={`${statusLabel} trigger ${index + 1} task type`}
+          value={trigger.taskType}
+          onChange={(event) =>
+            onChange({ ...trigger, taskType: event.target.value as TaskType })
+          }
+          className={`${SELECT_CLASS} text-xs`}
+        >
+          {TASK_TYPES.map((taskType) => (
+            <option key={taskType} value={taskType}>
+              {TASK_TYPE_LABELS[taskType]}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="flex items-center gap-1.5">
         <input
           type="text"
-          aria-label={`${statusLabel} starter ${index + 1} name`}
+          aria-label={`${statusLabel} trigger ${index + 1} name`}
           placeholder="Name (optional)"
-          value={starter.name}
+          value={trigger.name}
           maxLength={120}
-          onChange={(event) => onChange({ ...starter, name: event.target.value })}
+          onChange={(event) => onChange({ ...trigger, name: event.target.value })}
           className={`${INPUT_CLASS} min-w-0 flex-1`}
         />
         <button
           type="button"
           className={SECONDARY_BUTTON_SMALL}
-          aria-label={`Remove ${statusLabel} starter ${index + 1}`}
+          aria-label={`Remove ${statusLabel} trigger ${index + 1}`}
           onClick={onRemove}
         >
           Remove
         </button>
       </div>
       <VoiceInputTextarea
-        aria-label={`${statusLabel} starter ${index + 1} prompt`}
-        placeholder="Describe what this initial thread should do. Add skills with the picker below."
-        value={starter.prompt.text}
+        aria-label={`${statusLabel} trigger ${index + 1} prompt`}
+        placeholder="Describe what this trigger's thread should do. Add skills with the picker below."
+        value={trigger.prompt.text}
         onValueChange={(text) =>
-          onChange({ ...starter, prompt: { text, mentions: starter.prompt.mentions } })
+          onChange({ ...trigger, prompt: { text, mentions: trigger.prompt.mentions } })
         }
         className={TEXTAREA_CLASS}
       />
@@ -672,7 +820,7 @@ function StarterEditor({
                 aria-label={`Remove skill ${mention.resource.name}`}
                 className="text-muted-foreground hover:text-foreground"
                 onClick={() =>
-                  onChange({ ...starter, prompt: removeSkillMention(starter.prompt, mention) })
+                  onChange({ ...trigger, prompt: removeSkillMention(trigger.prompt, mention) })
                 }
               >
                 ×
@@ -683,7 +831,7 @@ function StarterEditor({
       ) : null}
       <div className="flex flex-wrap items-center gap-2">
         <select
-          aria-label={`Add skill to ${statusLabel} starter ${index + 1}`}
+          aria-label={`Add skill to ${statusLabel} trigger ${index + 1}`}
           value=""
           disabled={skills === null || skills.length === 0}
           onChange={(event) => handleAddSkill(event.target.value)}
@@ -707,10 +855,10 @@ function StarterEditor({
       <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
         <input
           type="checkbox"
-          checked={starter.firstEntryOnly}
-          aria-label={`${statusLabel} starter ${index + 1} only create a thread on first entry`}
+          checked={trigger.firstEntryOnly}
+          aria-label={`${statusLabel} trigger ${index + 1} only create a thread on first entry`}
           onChange={(event) =>
-            onChange({ ...starter, firstEntryOnly: event.target.checked })
+            onChange({ ...trigger, firstEntryOnly: event.target.checked })
           }
           className="h-3.5 w-3.5 accent-primary"
         />
@@ -809,32 +957,33 @@ function ThinFactorySettings() {
     setNotice(null);
   };
 
-  const addStarter = (status: TaskStatus) => {
+  const addTrigger = (status: TaskStatus) => {
     setDraft((current) => {
       if (current === null) return null;
-      const starter: Starter = {
-        id: createStarterId(),
+      const trigger: Trigger = {
+        id: createTriggerId(),
         name: "",
+        taskType: DEFAULT_TASK_TYPE,
         prompt: { text: "", mentions: [] },
         firstEntryOnly: true,
       };
       return {
         ...current,
-        starters: { ...current.starters, [status]: [...current.starters[status], starter] },
+        triggers: { ...current.triggers, [status]: [...current.triggers[status], trigger] },
       };
     });
     setNotice(null);
   };
 
-  const replaceStarter = (status: TaskStatus, starterId: string, next: Starter) => {
+  const replaceTrigger = (status: TaskStatus, triggerId: string, next: Trigger) => {
     setDraft((current) => {
       if (current === null) return null;
       return {
         ...current,
-        starters: {
-          ...current.starters,
-          [status]: current.starters[status].map((starter) =>
-            starter.id === starterId ? next : starter,
+        triggers: {
+          ...current.triggers,
+          [status]: current.triggers[status].map((trigger) =>
+            trigger.id === triggerId ? next : trigger,
           ),
         },
       };
@@ -842,14 +991,14 @@ function ThinFactorySettings() {
     setNotice(null);
   };
 
-  const removeStarter = (status: TaskStatus, starterId: string) => {
+  const removeTrigger = (status: TaskStatus, triggerId: string) => {
     setDraft((current) => {
       if (current === null) return null;
       return {
         ...current,
-        starters: {
-          ...current.starters,
-          [status]: current.starters[status].filter((starter) => starter.id !== starterId),
+        triggers: {
+          ...current.triggers,
+          [status]: current.triggers[status].filter((trigger) => trigger.id !== triggerId),
         },
       };
     });
@@ -869,22 +1018,22 @@ function ThinFactorySettings() {
       enabledStatuses: TASK_STATUSES.filter((status) =>
         draft.enabledStatuses.includes(status),
       ),
-      starters: Object.fromEntries(
+      triggers: Object.fromEntries(
         TASK_STATUSES.map((status) => [
           status,
-          draft.starters[status].map((starter) => ({
-            ...starter,
-            name: starter.name.trim(),
+          draft.triggers[status].map((trigger) => ({
+            ...trigger,
+            name: trigger.name.trim(),
             prompt: {
-              text: starter.prompt.text,
+              text: trigger.prompt.text,
               mentions: reconcilePromptMentions(
-                starter.prompt.text,
-                starter.prompt.mentions,
+                trigger.prompt.text,
+                trigger.prompt.mentions,
               ),
             },
           })),
         ]),
-      ) as Record<TaskStatus, Starter[]>,
+      ) as Record<TaskStatus, Trigger[]>,
     };
     if (normalized.enabledStatuses.length === 0) {
       setSaveError("Enable at least one status.");
@@ -892,17 +1041,17 @@ function ThinFactorySettings() {
     }
     if (
       normalized.enabledStatuses.some((status) =>
-        normalized.starters[status].some((starter) => starter.prompt.text.trim() === ""),
+        normalized.triggers[status].some((trigger) => trigger.prompt.text.trim() === ""),
       )
     ) {
-      setSaveError("Fill in or remove empty initial thread prompts before saving.");
+      setSaveError("Fill in or remove empty trigger prompts before saving.");
       return;
     }
-    const hasEnabledStarters = normalized.enabledStatuses.some(
-      (status) => normalized.starters[status].length > 0,
+    const hasEnabledTriggers = normalized.enabledStatuses.some(
+      (status) => normalized.triggers[status].length > 0,
     );
-    if (hasEnabledStarters && !isDefaultsReady(normalized.defaults)) {
-      setSaveError("Choose a default provider and model before saving initial threads.");
+    if (hasEnabledTriggers && !isDefaultsReady(normalized.defaults)) {
+      setSaveError("Choose a default provider and model before saving triggers.");
       return;
     }
     setSaving(true);
@@ -922,8 +1071,8 @@ function ThinFactorySettings() {
       <section className="space-y-2">
         <div className="text-sm font-medium">Thread defaults</div>
         <p className="text-xs text-muted-foreground">
-          Every initial thread starts with these settings in the project&apos;s default
-          environment, like a new BB thread.
+          Every thread started by a trigger uses these settings in the project&apos;s
+          default environment, like a new BB thread.
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <ProviderModelPicker
@@ -955,7 +1104,7 @@ function ThinFactorySettings() {
         <div className="text-sm font-medium">Statuses to use</div>
         <p className="text-xs text-muted-foreground">
           Enabled statuses show on the board and in quick-add. Unchecked statuses keep their
-          initial threads but do not show or start them.
+          triggers but do not show or start them.
         </p>
         <div className="flex flex-wrap gap-1.5">
           {TASK_STATUSES.map((status) => {
@@ -980,9 +1129,9 @@ function ThinFactorySettings() {
       </section>
 
       <section className="space-y-2">
-        <div className="text-sm font-medium">Initial threads</div>
+        <div className="text-sm font-medium">Triggers</div>
         <p className="text-xs text-muted-foreground">
-          Threads started automatically when a task enters an enabled status.
+          Triggers start threads automatically when a task enters an enabled status.
         </p>
         {skillsError === null ? null : (
           <p className="text-xs text-destructive">Skills unavailable: {skillsError}</p>
@@ -994,25 +1143,25 @@ function ThinFactorySettings() {
               <button
                 type="button"
                 className={SECONDARY_BUTTON_SMALL}
-                aria-label={`Add starter for ${STATUS_LABELS[status]}`}
-                onClick={() => addStarter(status)}
+                aria-label={`Add trigger for ${STATUS_LABELS[status]}`}
+                onClick={() => addTrigger(status)}
               >
-                Add starter
+                Add trigger
               </button>
             </div>
-            {draft.starters[status].length === 0 ? (
-              <p className="text-xs text-muted-foreground">No initial threads.</p>
+            {draft.triggers[status].length === 0 ? (
+              <p className="text-xs text-muted-foreground">No triggers.</p>
             ) : (
               <div className="space-y-2">
-                {draft.starters[status].map((starter, index) => (
-                  <StarterEditor
-                    key={starter.id}
+                {draft.triggers[status].map((trigger, index) => (
+                  <TriggerEditor
+                    key={trigger.id}
                     statusLabel={STATUS_LABELS[status]}
                     index={index}
-                    starter={starter}
+                    trigger={trigger}
                     skills={skills}
-                    onChange={(next) => replaceStarter(status, starter.id, next)}
-                    onRemove={() => removeStarter(status, starter.id)}
+                    onChange={(next) => replaceTrigger(status, trigger.id, next)}
+                    onRemove={() => removeTrigger(status, trigger.id)}
                   />
                 ))}
               </div>
@@ -1053,7 +1202,7 @@ export default definePluginApp((app) => {
     id: "thin-factory",
     title: "Thin Factory",
     description:
-      "Default model, statuses, and the initial threads started when a task enters a status.",
+      "Default model, statuses, and the triggers that start threads when a task enters a status.",
     component: ThinFactorySettings,
   });
 });
