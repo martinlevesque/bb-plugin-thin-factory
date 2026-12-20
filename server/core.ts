@@ -4,6 +4,7 @@ import { configSchema } from "./contract";
 import { spawnTrigger } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
+  NO_LINKED_TASKS_PROJECT_MESSAGE,
   defaultConfig,
   isDefaultsReady,
   type BoardData,
@@ -144,6 +145,34 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     return parsed.data;
   }
 
+  async function readLastUsedProjectId(): Promise<string | null> {
+    const stored = await bb.storage.kv.get<unknown>("last-used-bb-project-id");
+    return typeof stored === "string" ? stored : null;
+  }
+
+  async function rememberUsedProject(projectId: string): Promise<void> {
+    await bb.storage.kv.set("last-used-bb-project-id", projectId);
+  }
+
+  async function listActiveBbProjects(): Promise<Array<{ id: string; name: string }>> {
+    const projectList = await bb.sdk.projects.list();
+    return projectList
+      .map((project) => ({
+        id: project.id,
+        name: project.name,
+        kind: (project as { kind?: string }).kind,
+      }))
+      .filter((project) => project.kind !== "personal")
+      .map(({ id, name }) => ({ id, name }));
+  }
+
+  function findTrackerForBbProject<T extends { linkedBbProjectId: string | null }>(
+    projectList: readonly T[],
+    bbProjectId: string,
+  ): T | null {
+    return projectList.find((project) => project.linkedBbProjectId === bbProjectId) ?? null;
+  }
+
   async function getConfig(): Promise<ThinFactoryConfig> {
     return readConfig();
   }
@@ -230,11 +259,13 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   const quickAdd = (input: QuickAddArgs) =>
     runExclusive(async (): Promise<MutationResult> => {
-      const projectList = await tasks.listProjects();
-      const project = projectList.find((entry) => entry.id === input.projectId);
-      if (project === undefined) {
-        throw new Error(`Tasks project not found: ${input.projectId}`);
+      const bbProjectList = await listActiveBbProjects();
+      const bbProject = bbProjectList.find((entry) => entry.id === input.projectId);
+      if (bbProject === undefined) {
+        throw new Error(`Project not found: ${input.projectId}`);
       }
+      const projectList = await tasks.listProjects();
+      const project = findTrackerForBbProject(projectList, bbProject.id);
       const config = await readConfig();
       if (!config.enabledStatuses.includes(input.status)) {
         throw new Error("That status is not enabled in Thin Factory settings.");
@@ -252,18 +283,13 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
       const title = taskTitleFromPrompt(input.prompt);
       if (title === null) throw new Error("Write a task prompt first.");
-      const linkedBbProjectId = project.linkedBbProjectId;
-      if (selected.length > 0) {
-        if (!isDefaultsReady(config.defaults)) {
-          throw new Error(
-            "Choose a default provider and model in Settings before starting threads.",
-          );
-        }
-        if (linkedBbProjectId === null) {
-          throw new Error(
-            "Link this Tasks project to a BB project in Tasks before starting threads.",
-          );
-        }
+      if (project === null) {
+        throw new Error(NO_LINKED_TASKS_PROJECT_MESSAGE);
+      }
+      if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
+        throw new Error(
+          "Choose a default provider and model in Settings before starting threads.",
+        );
       }
 
       const task = await tasks.createTask({
@@ -272,12 +298,13 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         description: input.prompt.trim(),
         status: input.status,
       });
+      await rememberUsedProject(bbProject.id);
       store.upsertTaskState(task, now());
       store.recordStatusEntry(task.id, task.status, now());
       store.setTaskType(task.id, taskType);
 
       const runs: BoardRun[] = [];
-      if (selected.length > 0 && linkedBbProjectId !== null) {
+      if (selected.length > 0) {
         for (const trigger of selected) {
           runs.push(
             await spawnTrigger({
@@ -285,7 +312,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
               tasks,
               store,
               config,
-              bbProjectId: linkedBbProjectId,
+              bbProjectId: bbProject.id,
               task,
               trigger,
               now,
@@ -293,7 +320,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
           );
         }
       }
-      bb.realtime.publish("board-changed", { projectId: task.projectId });
+      bb.realtime.publish("board-changed", { projectId: bbProject.id });
       return { task: summarizeTask(task, taskType), runs };
     });
 
@@ -351,37 +378,45 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   const getBoard = (input: BoardGetArgs) =>
     runExclusive(async (): Promise<BoardData> => {
-      const projectList = await tasks.listProjects();
-      const projects: BoardProject[] = projectList.map((project) => ({
-        id: project.id,
-        name: project.name,
-        prefix: project.prefix,
-        linkedBbProjectId: project.linkedBbProjectId,
-      }));
+      const [bbProjectList, projectList] = await Promise.all([
+        listActiveBbProjects(),
+        tasks.listProjects(),
+      ]);
+      const projects: BoardProject[] = bbProjectList.map((bbProject) => {
+        const tracker = findTrackerForBbProject(projectList, bbProject.id);
+        return {
+          id: bbProject.id,
+          name: bbProject.name,
+          prefix: tracker?.prefix ?? null,
+          tasksProjectId: tracker?.id ?? null,
+        };
+      });
 
       let selectedProjectId: string | null = null;
       if (input.projectId !== null) {
         if (!projects.some((project) => project.id === input.projectId)) {
-          throw new Error(`Tasks project not found: ${input.projectId}`);
+          throw new Error(`Project not found: ${input.projectId}`);
         }
         selectedProjectId = input.projectId;
+        await rememberUsedProject(selectedProjectId);
       } else {
-        const preferred = input.preferredBbProjectId ?? null;
-        if (preferred !== null) {
-          selectedProjectId =
-            projects.find((project) => project.linkedBbProjectId === preferred)?.id ?? null;
+        const lastUsed = await readLastUsedProjectId();
+        if (lastUsed !== null && projects.some((project) => project.id === lastUsed)) {
+          selectedProjectId = lastUsed;
         }
-        if (selectedProjectId === null) {
-          selectedProjectId =
-            projects.find((project) => project.linkedBbProjectId !== null)?.id ?? null;
+        const preferred = input.preferredBbProjectId ?? null;
+        if (
+          selectedProjectId === null &&
+          preferred !== null &&
+          projects.some((project) => project.id === preferred)
+        ) {
+          selectedProjectId = preferred;
         }
         if (selectedProjectId === null) {
           selectedProjectId = projects[0]?.id ?? null;
         }
       }
 
-      const taskList =
-        selectedProjectId === null ? [] : await tasks.listAllTasks(selectedProjectId);
       const taskTypes = store.loadTaskTypes();
       const runsByTask = new Map<string, BoardRun[]>();
       for (const run of store.listRuns()) {
@@ -389,17 +424,28 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         if (existing === undefined) runsByTask.set(run.taskId, [run]);
         else existing.push(run);
       }
-      const boardTasks: BoardTask[] = taskList.map((task) => ({
-        id: task.id,
-        projectId: task.projectId,
-        key: task.key,
-        title: task.title,
-        status: task.status,
-        taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
-        createdAt: task.createdAt,
-        updatedAt: task.updatedAt,
-        runs: runsByTask.get(task.id) ?? [],
-      }));
+
+      const selectedProject =
+        selectedProjectId === null
+          ? null
+          : (projects.find((project) => project.id === selectedProjectId) ?? null);
+      const selectedTrackerId = selectedProject?.tasksProjectId ?? null;
+      const taskList =
+        selectedTrackerId === null ? [] : await tasks.listAllTasks(selectedTrackerId);
+      const boardTasks: BoardTask[] =
+        selectedProjectId === null
+          ? []
+          : taskList.map((task) => ({
+              id: task.id,
+              projectId: selectedProjectId,
+              key: task.key,
+              title: task.title,
+              status: task.status,
+              taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+              createdAt: task.createdAt,
+              updatedAt: task.updatedAt,
+              runs: runsByTask.get(task.id) ?? [],
+            }));
       return { projects, selectedProjectId, tasks: boardTasks };
     });
 

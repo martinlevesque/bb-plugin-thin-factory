@@ -18,6 +18,9 @@ export type TaskType = (typeof TASK_TYPES)[number];
 
 export const DEFAULT_TASK_TYPE: TaskType = "task";
 
+export const NO_LINKED_TASKS_PROJECT_MESSAGE =
+  "This BB project has no linked Tasks project. Link one in Tasks first.";
+
 export function isTaskType(value: unknown): value is TaskType {
   return typeof value === "string" && (TASK_TYPES as readonly string[]).includes(value);
 }
@@ -106,8 +109,8 @@ export interface BoardTask {
 export interface BoardProject {
   id: string;
   name: string;
-  prefix: string;
-  linkedBbProjectId: string | null;
+  prefix: string | null;
+  tasksProjectId: string | null;
 }
 
 export interface BoardData {

@@ -1,0 +1,90 @@
+import { useState } from "react";
+import type { BoardData, BoardTask, TaskStatus, ThinFactoryConfig } from "../../../shared/model";
+import { STATUS_LABELS } from "../../labels";
+import { TaskCard } from "./task-card";
+
+interface TaskBoardProps {
+  config: ThinFactoryConfig | null;
+  board: BoardData | null;
+  enabledStatuses: TaskStatus[];
+  loading: boolean;
+  onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
+  onOpenThread: (threadId: string) => void;
+}
+
+export function TaskBoard({
+  config,
+  board,
+  enabledStatuses,
+  loading,
+  onMoveTask,
+  onOpenThread,
+}: TaskBoardProps) {
+  const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+
+  const moveTask = async (task: BoardTask, status: TaskStatus) => {
+    if (movingTaskId !== null || status === task.status) return;
+    setMovingTaskId(task.id);
+    try {
+      await onMoveTask(task, status);
+    } finally {
+      setMovingTaskId(null);
+    }
+  };
+
+  if (config === null) return null;
+
+  return (
+    <section aria-label="Task board" className="space-y-2">
+      {board === null ? (
+        loading ? (
+          <p className="text-sm text-muted-foreground">Loading tasks…</p>
+        ) : null
+      ) : board.projects.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
+          No active BB projects yet.
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <div
+            className="grid gap-3"
+            style={{
+              gridTemplateColumns: `repeat(${enabledStatuses.length}, minmax(220px, 1fr))`,
+            }}
+          >
+            {enabledStatuses.map((status) => {
+              const tasks = board.tasks.filter((task) => task.status === status);
+              return (
+                <section
+                  key={status}
+                  aria-label={`${STATUS_LABELS[status]} tasks`}
+                  className="space-y-2 rounded-lg border border-border p-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h2 className="text-xs font-medium">{STATUS_LABELS[status]}</h2>
+                    <span className="text-xs text-muted-foreground">{tasks.length}</span>
+                  </div>
+                  {tasks.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">No tasks</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {tasks.map((task) => (
+                        <TaskCard
+                          key={task.id}
+                          task={task}
+                          movingDisabled={movingTaskId !== null}
+                          onMoveTask={(entry, next) => void moveTask(entry, next)}
+                          onOpenThread={onOpenThread}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
