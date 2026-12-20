@@ -114,8 +114,8 @@ describe("thin-factory plugin", () => {
       expect(await renderedSlot.findByRole("button", { name: "Create task" })).toBeTruthy();
     });
 
-    it("shows the empty Tasks projects message", async () => {
-      expect(await renderedSlot.findByText(/No Tasks projects yet/)).toBeTruthy();
+    it("shows the empty BB projects message", async () => {
+      expect(await renderedSlot.findByText(/No active BB projects yet/)).toBeTruthy();
     });
   });
 });

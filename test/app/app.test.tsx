@@ -17,10 +17,10 @@ import type {
   ThinFactoryConfig,
 } from "../../shared/model";
 import {
+  makeBoardProject,
   makeBoardRun,
   makeBoardTask,
   makeConfig,
-  makeProject,
   makeSkill,
   makeTrigger,
 } from "../fixtures";
@@ -97,7 +97,7 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
   return {
     config_get: () => ({ config: makeConfig() }),
     skills_list: () => ({ skills: [] }),
-    board_get: () => ({ projects: [makeProject()], selectedProjectId: "tp_1", tasks: [] }),
+    board_get: () => ({ projects: [makeBoardProject()], selectedProjectId: "proj_1", tasks: [] }),
     quick_add: (input) => ({
       task: {
         id: "t1",
@@ -133,7 +133,7 @@ function mountBoard(options: {
   threads?: NonNullable<RenderSlotOptions<typeof rpcContract>["threads"]>;
 } = {}): RenderedSlot {
   const config = options.config ?? makeConfig();
-  const projects = options.projects ?? [makeProject()];
+  const projects = options.projects ?? [makeBoardProject()];
   const defaultSelectedProjectId = projects[0]?.id ?? null;
   const selectedProjectId =
     options.selectedProjectId === undefined
@@ -188,16 +188,21 @@ function mountSettingsWith(
 describe("Thin Factory page", () => {
   describe("project selection", () => {
     const projects = [
-      makeProject({
-        id: "tp_ctx",
+      makeBoardProject({
+        id: "proj_ctx",
         name: "Payments",
         prefix: "PAY",
-        linkedBbProjectId: "proj_ctx",
+        tasksProjectId: "tp_ctx",
       }),
-      makeProject({ id: "tp_other", name: "Other", prefix: "OTH", linkedBbProjectId: null }),
+      makeBoardProject({
+        id: "proj_other",
+        name: "Other",
+        prefix: null,
+        tasksProjectId: null,
+      }),
     ];
 
-    describe("when the context project is linked", () => {
+    describe("when the context BB project is active", () => {
       let slot: RenderedSlot;
       let projectSelect: HTMLSelectElement;
       let boardCalls: Array<Record<string, unknown>>;
@@ -212,27 +217,34 @@ describe("Thin Factory page", () => {
                 projects,
                 selectedProjectId:
                   input.projectId ??
-                  (input.preferredBbProjectId === "proj_ctx" ? "tp_ctx" : "tp_ctx"),
+                  (input.preferredBbProjectId === "proj_ctx" ? "proj_ctx" : "proj_ctx"),
                 tasks: [],
               };
             },
           }),
         );
         projectSelect = (await slot.findByRole("combobox", {
-          name: "Tasks project",
+          name: "BB project",
         })) as HTMLSelectElement;
-        await waitFor(() => expect(projectSelect.value).toBe("tp_ctx"));
+        await waitFor(() => expect(projectSelect.value).toBe("proj_ctx"));
       });
 
-      it("requests the board with the linked BB project preference", () => {
+      it("requests the board with the active BB project preference", () => {
         expect(boardCalls[0]).toMatchObject({
           projectId: null,
           preferredBbProjectId: "proj_ctx",
         });
       });
 
-      it("selects the linked Tasks project", () => {
-        expect(projectSelect.value).toBe("tp_ctx");
+      it("lists all active BB projects", () => {
+        expect(Array.from(projectSelect.options).map((option) => option.value)).toEqual([
+          "proj_ctx",
+          "proj_other",
+        ]);
+      });
+
+      it("selects the preferred BB project", () => {
+        expect(projectSelect.value).toBe("proj_ctx");
       });
     });
   });
@@ -257,13 +269,18 @@ describe("Thin Factory page", () => {
 
     describe("with the todo triggers configured", () => {
       const projects = [
-        makeProject({
-          id: "tp_ctx",
+        makeBoardProject({
+          id: "proj_ctx",
           name: "Payments",
           prefix: "PAY",
-          linkedBbProjectId: "proj_ctx",
+          tasksProjectId: "tp_ctx",
         }),
-        makeProject({ id: "tp_other", name: "Other", prefix: "OTH", linkedBbProjectId: null }),
+        makeBoardProject({
+          id: "proj_other",
+          name: "Other",
+          prefix: null,
+          tasksProjectId: null,
+        }),
       ];
 
       let slot: RenderedSlot;
@@ -282,7 +299,7 @@ describe("Thin Factory page", () => {
               boardCalls.push(input as Record<string, unknown>);
               return {
                 projects,
-                selectedProjectId: input.projectId ?? "tp_ctx",
+                selectedProjectId: input.projectId ?? "proj_ctx",
                 tasks: [],
               };
             },
@@ -291,7 +308,7 @@ describe("Thin Factory page", () => {
               return {
                 task: {
                   id: `task_${quickAddCalls.length}`,
-                  key: input.projectId === "tp_other" ? "OTH-1" : "PAY-1",
+                  key: input.projectId === "proj_other" ? "OTH-1" : "PAY-1",
                   title: "Fix checkout",
                   status: input.status,
                   taskType: input.taskType ?? "task",
@@ -302,9 +319,9 @@ describe("Thin Factory page", () => {
           }),
         );
         projectSelect = (await slot.findByRole("combobox", {
-          name: "Tasks project",
+          name: "BB project",
         })) as HTMLSelectElement;
-        await waitFor(() => expect(projectSelect.value).toBe("tp_ctx"));
+        await waitFor(() => expect(projectSelect.value).toBe("proj_ctx"));
         statusSelect = slot.getByRole("combobox", { name: "Initial status" }) as HTMLSelectElement;
       }
 
@@ -356,7 +373,7 @@ describe("Thin Factory page", () => {
 
           it("sends the prompt, selected status, and checked triggers", () => {
             expect(quickAddCalls[0]).toEqual({
-              projectId: "tp_ctx",
+              projectId: "proj_ctx",
               prompt: "Fix checkout\nDetails here",
               status: "todo",
               taskType: "task",
@@ -374,22 +391,24 @@ describe("Thin Factory page", () => {
 
           it("refreshes the board for the selected project", async () => {
             await waitFor(() =>
-              expect(boardCalls.some((call) => call.projectId === "tp_ctx")).toBe(true),
+              expect(boardCalls.some((call) => call.projectId === "proj_ctx")).toBe(true),
             );
           });
         });
       });
 
-      describe("after switching to the unlinked project", () => {
+      describe("after switching to a BB project without a linked Tasks project", () => {
         beforeEach(async () => {
           fireEvent.change(statusSelect, { target: { value: "todo" } });
-          fireEvent.change(projectSelect, { target: { value: "tp_other" } });
-          await slot.findByText(/Link this Tasks project to a BB project in Tasks/);
-          await waitFor(() => expect(projectSelect.value).toBe("tp_other"));
+          fireEvent.change(projectSelect, { target: { value: "proj_other" } });
+          await slot.findByText(/This BB project has no linked Tasks project/);
+          await waitFor(() => expect(projectSelect.value).toBe("proj_other"));
         });
 
         it("shows the unlinked project hint", () => {
-          expect(slot.getByText(/Link this Tasks project to a BB project in Tasks/)).toBeTruthy();
+          expect(
+            slot.getByText(/This BB project has no linked Tasks project/),
+          ).toBeTruthy();
         });
 
         it("disables triggers for the unlinked project", () => {
@@ -399,23 +418,11 @@ describe("Thin Factory page", () => {
           expect(planCheckbox.disabled).toBe(true);
         });
 
-        describe("when submitting a task", () => {
-          beforeEach(async () => {
-            const prompt = slot.getByRole("textbox", { name: "Task prompt" });
-            fireEvent.change(prompt, { target: { value: "Write docs" } });
-            fireEvent.click(slot.getByRole("button", { name: "Create task" }));
-            await waitFor(() => expect(quickAddCalls).toHaveLength(1));
-          });
-
-          it("sends no trigger ids", () => {
-            expect(quickAddCalls[0]).toMatchObject({
-              projectId: "tp_other",
-              prompt: "Write docs",
-              status: "todo",
-              taskType: "task",
-              triggerIds: [],
-            });
-          });
+        it("disables task creation for the unlinked project", () => {
+          const createButton = slot.getByRole("button", {
+            name: "Create task",
+          }) as HTMLButtonElement;
+          expect(createButton.disabled).toBe(true);
         });
       });
     });
@@ -503,7 +510,7 @@ describe("Thin Factory page", () => {
 
         it("sends the selected task type and matching trigger", () => {
           expect(quickAddCalls[0]).toEqual({
-            projectId: "tp_1",
+            projectId: "proj_1",
             prompt: "Crash on checkout",
             status: "todo",
             taskType: "bug",
@@ -685,8 +692,8 @@ describe("Thin Factory page", () => {
           config: makeConfig({ enabledStatuses: ["todo", "done"] }),
           rpc: {
             board_get: () => ({
-              projects: [makeProject()],
-              selectedProjectId: "tp_1",
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
               tasks: boardTasks,
             }),
             move_task: (input) => {
@@ -742,8 +749,8 @@ describe("Thin Factory page", () => {
             board_get: () => {
               boardCalls += 1;
               return {
-                projects: [makeProject()],
-                selectedProjectId: "tp_1",
+                projects: [makeBoardProject()],
+                selectedProjectId: "proj_1",
                 tasks: [],
               };
             },
@@ -754,7 +761,7 @@ describe("Thin Factory page", () => {
 
       it("refreshes the board when board-changed is emitted", async () => {
         const callsBeforeRealtime = boardCalls;
-        await slot.behavior.emitRealtime("board-changed", { projectId: "tp_1" });
+        await slot.behavior.emitRealtime("board-changed", { projectId: "proj_1" });
         await waitFor(() => expect(boardCalls).toBeGreaterThan(callsBeforeRealtime));
       });
     });

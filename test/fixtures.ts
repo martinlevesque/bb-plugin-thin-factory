@@ -1,5 +1,6 @@
 import {
   TASK_STATUSES,
+  type BoardProject,
   type BoardRun,
   type BoardTask,
   type PromptDraft,
@@ -11,6 +12,31 @@ import {
   type Trigger,
 } from "../shared/model";
 import type { TasksProject, TasksTask } from "../server/tasks";
+
+export interface FakeBbProject {
+  id: string;
+  name: string;
+  kind?: "standard" | "personal";
+}
+
+export function makeBbProject(overrides: Partial<FakeBbProject> = {}): FakeBbProject {
+  return {
+    id: "proj_1",
+    name: "Thin Tracker",
+    kind: "standard",
+    ...overrides,
+  };
+}
+
+export function makeBoardProject(overrides: Partial<BoardProject> = {}): BoardProject {
+  return {
+    id: "proj_1",
+    name: "Thin Tracker",
+    prefix: "TFT",
+    tasksProjectId: "tp_1",
+    ...overrides,
+  };
+}
 
 export function makeProject(overrides: Partial<TasksProject> = {}): TasksProject {
   return {
@@ -66,7 +92,7 @@ export function makeBoardRun(overrides: Partial<BoardRun> = {}): BoardRun {
 export function makeBoardTask(overrides: Partial<BoardTask> = {}): BoardTask {
   return {
     id: "task_1",
-    projectId: "tp_1",
+    projectId: "proj_1",
     key: "TFT-1",
     title: "Fix login",
     status: "todo",

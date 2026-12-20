@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
 import {
+  NO_LINKED_TASKS_PROJECT_MESSAGE,
   TASK_STATUSES,
   type SkillOption,
   type TaskStatus,
@@ -12,7 +13,14 @@ import {
   type TasksProject,
   type TasksTask,
 } from "../../server/tasks";
-import { makeConfig, makeProject, makeTrigger, makeTask } from "../fixtures";
+import {
+  makeBbProject,
+  makeConfig,
+  makeProject,
+  makeTrigger,
+  makeTask,
+  type FakeBbProject,
+} from "../fixtures";
 
 type Core = ReturnType<typeof createCore>;
 type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
@@ -37,10 +45,12 @@ interface Control {
 async function setup(
   options: {
     config?: ThinFactoryConfig;
+    bbProjects?: FakeBbProject[];
     projects?: TasksProject[];
     tasks?: TasksTask[];
   } = {},
 ) {
+  const bbProjects = options.bbProjects ? [...options.bbProjects] : [makeBbProject()];
   const projects = options.projects ? [...options.projects] : [makeProject()];
   let taskList = options.tasks ? [...options.tasks] : [];
   const attachCalls: Array<{ taskId: string; threadId: string }> = [];
@@ -58,6 +68,9 @@ async function setup(
   const host = createFakePluginHost({
     pluginId: "thin-factory",
     sdk: {
+      projects: {
+        list: async () => bbProjects,
+      },
       plugins: {
         callRpc: async (args) => {
           const input = (args.input ?? {}) as Record<string, unknown>;
@@ -540,7 +553,7 @@ describe("reconcile", () => {
 
       beforeEach(async () => {
         const created = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Crash",
           status: "backlog",
           taskType: "bug",
@@ -650,7 +663,7 @@ describe("quickAdd", () => {
 
       beforeEach(async () => {
         result = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Fix the checkout bug\nMore detail here",
           status: "todo",
           triggerIds: ["s2"],
@@ -711,7 +724,7 @@ describe("quickAdd", () => {
 
       beforeEach(async () => {
         created = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Fix the crash",
           status: "todo",
           taskType: "bug",
@@ -737,7 +750,7 @@ describe("quickAdd", () => {
               position: 2,
             }),
           );
-          board = await ctx.core.getBoard({ projectId: "tp_1" });
+          board = await ctx.core.getBoard({ projectId: "proj_1" });
         });
 
         it("presents the chosen task type", () => {
@@ -788,7 +801,7 @@ describe("quickAdd", () => {
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "tp_1",
+            projectId: "proj_1",
             prompt: "Crash",
             status: "todo",
             taskType: "bug",
@@ -811,7 +824,7 @@ describe("quickAdd", () => {
 
       beforeEach(async () => {
         created = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Crash",
           status: "todo",
           taskType: "bug",
@@ -850,7 +863,7 @@ describe("quickAdd", () => {
 
       beforeEach(async () => {
         created = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Do work",
           status: "todo",
           triggerIds: ["once"],
@@ -889,14 +902,9 @@ describe("quickAdd", () => {
             canceled: [makeTrigger({ id: "s_canceled" })],
           },
         }),
-        projects: [
-          makeProject(),
-          makeProject({
-            id: "tp_2",
-            name: "Unlinked",
-            prefix: "UNL",
-            linkedBbProjectId: null,
-          }),
+        bbProjects: [
+          makeBbProject(),
+          makeBbProject({ id: "proj_2", name: "Unlinked" }),
         ],
       });
     });
@@ -907,7 +915,7 @@ describe("quickAdd", () => {
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "tp_1",
+            projectId: "proj_1",
             prompt: "Do work",
             status: "canceled",
             triggerIds: [],
@@ -930,7 +938,7 @@ describe("quickAdd", () => {
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "tp_1",
+            projectId: "proj_1",
             prompt: "Do work",
             status: "todo",
             triggerIds: ["missing"],
@@ -947,13 +955,13 @@ describe("quickAdd", () => {
       });
     });
 
-    describe("with a trigger on an unlinked project", () => {
+    describe("with a BB project that has no linked Tasks project", () => {
       let error: Error | null;
 
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "tp_2",
+            projectId: "proj_2",
             prompt: "Do work",
             status: "todo",
             triggerIds: ["s1"],
@@ -961,8 +969,8 @@ describe("quickAdd", () => {
         );
       });
 
-      it("rejects the unlinked trigger", () => {
-        expect(error?.message).toContain("Link this Tasks project to a BB project");
+      it("rejects the unlinked project", () => {
+        expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
       });
 
       it("does not create a task", () => {
@@ -971,32 +979,36 @@ describe("quickAdd", () => {
     });
   });
 
-  describe("unlinked project without triggers", () => {
+  describe("BB projects without a linked Tasks project", () => {
     let ctx: CoreTestContext;
-    let result: QuickAddResult;
+    let error: Error | null;
 
     beforeEach(async () => {
-      const unlinked = makeProject({
-        id: "tp_2",
-        name: "Unlinked",
-        prefix: "UNL",
-        linkedBbProjectId: null,
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject(),
+          makeBbProject({ id: "proj_2", name: "Unlinked" }),
+        ],
       });
-      ctx = await setup({ projects: [unlinked] });
-      result = await ctx.core.quickAdd({
-        projectId: "tp_2",
-        prompt: "Write docs",
-        status: "backlog",
-        triggerIds: [],
-      });
+      error = await captureError(
+        ctx.core.quickAdd({
+          projectId: "proj_2",
+          prompt: "Write docs",
+          status: "backlog",
+          triggerIds: [],
+        }),
+      );
     });
 
-    it("still creates the task", () => {
-      expect(result.task).toMatchObject({ key: "UNL-1", status: "backlog" });
+    it("rejects the request", () => {
+      expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
+    });
+
+    it("does not create a task", () => {
+      expect(ctx.createInputs).toHaveLength(0);
     });
 
     it("starts no runs or threads", () => {
-      expect(result.runs).toEqual([]);
       expect(ctx.spawnCalls).toHaveLength(0);
     });
   });
@@ -1021,7 +1033,7 @@ describe("quickAdd", () => {
           ? new Error("provider unavailable")
           : null;
       result = await ctx.core.quickAdd({
-        projectId: "tp_1",
+        projectId: "proj_1",
         prompt: "Do work",
         status: "todo",
         triggerIds: ["s1", "s2"],
@@ -1056,7 +1068,7 @@ describe("quickAdd", () => {
       });
       ctx.control.failAttach = true;
       attached = await ctx.core.quickAdd({
-        projectId: "tp_1",
+        projectId: "proj_1",
         prompt: "Do work",
         status: "todo",
         triggerIds: ["s1"],
@@ -1094,7 +1106,7 @@ describe("quickAdd", () => {
       await ctx.core.reconcile();
       [result, reconciled] = await Promise.all([
         ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Do work",
           status: "todo",
           triggerIds: ["s1"],
@@ -1253,7 +1265,7 @@ describe("moveTask", () => {
 
       beforeEach(async () => {
         created = await ctx.core.quickAdd({
-          projectId: "tp_1",
+          projectId: "proj_1",
           prompt: "Crash",
           status: "backlog",
           taskType: "bug",
@@ -1678,12 +1690,16 @@ describe("getBoard", () => {
             todo: [makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
           },
         }),
+        bbProjects: [
+          makeBbProject({ id: "proj_2", name: "Other" }),
+          makeBbProject({ id: "proj_ctx", name: "Payments" }),
+          makeBbProject({ id: "proj_unlinked", name: "Unlinked" }),
+        ],
         projects: [
-          makeProject({ id: "tp_0", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null }),
           makeProject({ id: "tp_2", name: "Other", prefix: "OTH", linkedBbProjectId: "proj_2" }),
           makeProject({
             id: "tp_1",
-            name: "Thin Tracker",
+            name: "Payments",
             prefix: "TFT",
             linkedBbProjectId: "proj_ctx",
           }),
@@ -1691,7 +1707,7 @@ describe("getBoard", () => {
       });
       await ctx.core.reconcile();
       added = await ctx.core.quickAdd({
-        projectId: "tp_1",
+        projectId: "proj_ctx",
         prompt: "Do work",
         status: "todo",
         triggerIds: ["s1"],
@@ -1708,12 +1724,25 @@ describe("getBoard", () => {
         });
       });
 
-      it("selects the matching linked project", () => {
-        expect(preferred.selectedProjectId).toBe("tp_1");
+      it("selects the matching BB project", () => {
+        expect(preferred.selectedProjectId).toBe("proj_ctx");
       });
 
-      it("returns all projects", () => {
-        expect(preferred.projects).toHaveLength(3);
+      it("returns all active BB projects", () => {
+        expect(preferred.projects.map((project) => project.id)).toEqual([
+          "proj_2",
+          "proj_ctx",
+          "proj_unlinked",
+        ]);
+      });
+
+      it("includes the linked Tasks project details", () => {
+        expect(preferred.projects.find((project) => project.id === "proj_ctx")).toEqual({
+          id: "proj_ctx",
+          name: "Payments",
+          prefix: "TFT",
+          tasksProjectId: "tp_1",
+        });
       });
 
       it("includes the task with its runs", () => {
@@ -1734,24 +1763,49 @@ describe("getBoard", () => {
         fallback = await ctx.core.getBoard({ projectId: null });
       });
 
-      it("falls back to the first linked project", () => {
-        expect(fallback.selectedProjectId).toBe("tp_2");
+      it("falls back to the most recently used project", () => {
+        expect(fallback.selectedProjectId).toBe("proj_ctx");
       });
     });
 
-    describe("with an explicit project", () => {
+    describe("with an explicit BB project", () => {
       let explicit: BoardResult;
 
       beforeEach(async () => {
-        explicit = await ctx.core.getBoard({ projectId: "tp_0" });
+        explicit = await ctx.core.getBoard({ projectId: "proj_2" });
       });
 
       it("selects the explicit project", () => {
-        expect(explicit.selectedProjectId).toBe("tp_0");
+        expect(explicit.selectedProjectId).toBe("proj_2");
       });
 
       it("returns its tasks", () => {
         expect(explicit.tasks).toEqual([]);
+      });
+    });
+
+    describe("with an explicit BB project without a linked Tasks project", () => {
+      let unlinked: BoardResult;
+
+      beforeEach(async () => {
+        unlinked = await ctx.core.getBoard({ projectId: "proj_unlinked" });
+      });
+
+      it("selects the BB project", () => {
+        expect(unlinked.selectedProjectId).toBe("proj_unlinked");
+      });
+
+      it("reports no linked Tasks project", () => {
+        expect(unlinked.projects.find((project) => project.id === "proj_unlinked")).toEqual({
+          id: "proj_unlinked",
+          name: "Unlinked",
+          prefix: null,
+          tasksProjectId: null,
+        });
+      });
+
+      it("returns no tasks", () => {
+        expect(unlinked.tasks).toEqual([]);
       });
     });
 
@@ -1763,8 +1817,140 @@ describe("getBoard", () => {
       });
 
       it("rejects the request", () => {
-        expect(error?.message).toContain("Tasks project not found");
+        expect(error?.message).toContain("Project not found");
       });
+    });
+  });
+
+  describe("last used project", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject({ id: "proj_1", name: "First" }),
+          makeBbProject({ id: "proj_2", name: "Second" }),
+        ],
+        projects: [
+          makeProject({ id: "tp_1", name: "First", prefix: "FST", linkedBbProjectId: "proj_1" }),
+          makeProject({ id: "tp_2", name: "Second", prefix: "SND", linkedBbProjectId: "proj_2" }),
+        ],
+      });
+    });
+
+    describe("without a remembered project", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        board = await ctx.core.getBoard({ projectId: null });
+      });
+
+      it("falls back to the first active BB project", () => {
+        expect(board.selectedProjectId).toBe("proj_1");
+      });
+    });
+
+    describe("without a remembered project and with a preferred BB project", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        board = await ctx.core.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_2",
+        });
+      });
+
+      it("selects the preferred BB project", () => {
+        expect(board.selectedProjectId).toBe("proj_2");
+      });
+    });
+
+    describe("when a project was selected explicitly", () => {
+      let reopened: BoardResult;
+
+      beforeEach(async () => {
+        await ctx.core.getBoard({ projectId: "proj_2" });
+        reopened = await ctx.core.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_1",
+        });
+      });
+
+      it("selects the most recently used project over the preferred one", () => {
+        expect(reopened.selectedProjectId).toBe("proj_2");
+      });
+    });
+
+    describe("when a task was added to a project", () => {
+      let reopened: BoardResult;
+
+      beforeEach(async () => {
+        await ctx.core.quickAdd({
+          projectId: "proj_2",
+          prompt: "Do work",
+          status: "backlog",
+          triggerIds: [],
+        });
+        reopened = await ctx.core.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_1",
+        });
+      });
+
+      it("selects the project used by quick-add", () => {
+        expect(reopened.selectedProjectId).toBe("proj_2");
+      });
+    });
+
+    describe("across a core reload", () => {
+      let reopened: BoardResult;
+
+      beforeEach(async () => {
+        await ctx.core.getBoard({ projectId: "proj_2" });
+        const reloaded = createCore(ctx.host.bb);
+        reopened = await reloaded.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_1",
+        });
+      });
+
+      it("remembers the most recently used project", () => {
+        expect(reopened.selectedProjectId).toBe("proj_2");
+      });
+    });
+
+    describe("when the remembered project is no longer active", () => {
+      let reopened: BoardResult;
+
+      beforeEach(async () => {
+        await ctx.host.bb.storage.kv.set("last-used-bb-project-id", "proj_gone");
+        reopened = await ctx.core.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_1",
+        });
+      });
+
+      it("falls back to the preferred BB project", () => {
+        expect(reopened.selectedProjectId).toBe("proj_1");
+      });
+    });
+  });
+
+  describe("personal BB projects", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject({ id: "proj_1", name: "Work" }),
+          makeBbProject({ id: "proj_personal", name: "Personal", kind: "personal" }),
+        ],
+      });
+    });
+
+    it("does not list the personal project", async () => {
+      const board = await ctx.core.getBoard({ projectId: null });
+      expect(board.projects.map((project) => project.id)).toEqual(["proj_1"]);
     });
   });
 

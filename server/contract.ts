@@ -191,8 +191,8 @@ const boardTaskSchema = taskSummarySchema.extend({
 const boardProjectSchema = z.object({
   id: z.string(),
   name: z.string(),
-  prefix: z.string(),
-  linkedBbProjectId: z.string().nullable(),
+  prefix: z.string().nullable(),
+  tasksProjectId: z.string().nullable(),
 });
 
 export const boardDataSchema = z.object({
