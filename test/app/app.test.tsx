@@ -1,0 +1,1155 @@
+// @vitest-environment jsdom
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { fireEvent, waitFor, within } from "@testing-library/react";
+import {
+  loadPluginApp,
+  renderSlot,
+  type CapturedPluginApp,
+  type RenderedSlot,
+  type RenderSlotOptions,
+} from "@get-bb/plugin-sdk/testing/app";
+import type { ExperimentalThreadState } from "@get-bb/plugin-sdk/app";
+import { configSchema, rpcContract } from "../../server/contract";
+import type {
+  BoardProject,
+  BoardTask,
+  SkillOption,
+  ThinFactoryConfig,
+} from "../../shared/model";
+import {
+  makeBoardRun,
+  makeBoardTask,
+  makeConfig,
+  makeProject,
+  makeSkill,
+  makeTrigger,
+} from "../fixtures";
+
+type TestRpc = NonNullable<RenderSlotOptions<typeof rpcContract>["rpc"]>;
+
+let app: CapturedPluginApp;
+let slots: RenderedSlot[] = [];
+
+beforeAll(async () => {
+  app = await loadPluginApp(() => import("../../app"));
+});
+
+afterEach(() => {
+  for (const slot of slots) slot.lifecycle.unmount();
+  slots = [];
+});
+
+function mountNav(
+  rpc: TestRpc,
+  contextProjectId: string | null = "proj_ctx",
+  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads">> = {},
+) {
+  const slot = renderSlot(
+    app.navPanels[0]!,
+    { subPath: "" },
+    {
+      context: { projectId: contextProjectId },
+      experimental_rpcContract: rpcContract,
+      rpc,
+      ...options,
+    },
+  );
+  slots.push(slot);
+  return slot;
+}
+
+function makeThreadState(
+  status: "active" | "idle" | "error" | "pending" | "starting" | "stopping",
+  displayStatus: "active" | "idle" | "error" | "pending" | "starting" | "stopping" = status,
+): ExperimentalThreadState {
+  return {
+    status: "ready",
+    thread: {
+      id: "thr_test",
+      projectId: "proj_ctx",
+      providerId: "codex",
+      title: "Thread",
+      titleFallback: null,
+      status,
+      runtime: { displayStatus, failure: null },
+      archivedAt: null,
+      createdAt: 1,
+      deletedAt: null,
+      environmentId: null,
+      lastReadAt: null,
+      latestAttentionAt: 0,
+      lifecycleOwnerThreadId: null,
+      originKind: null,
+      originPluginId: null,
+      parentNotifications: "auto",
+      parentThreadId: null,
+      pinnedAt: null,
+      sectionId: null,
+      sourceThreadId: null,
+      updatedAt: 1,
+      visibility: "visible",
+      workEnvironmentIds: [],
+    },
+  };
+}
+
+function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
+  return {
+    config_get: () => ({ config: makeConfig() }),
+    skills_list: () => ({ skills: [] }),
+    board_get: () => ({ projects: [makeProject()], selectedProjectId: "tp_1", tasks: [] }),
+    quick_add: (input) => ({
+      task: {
+        id: "t1",
+        key: "TFT-1",
+        title: "Fix login",
+        status: input.status,
+        taskType: input.taskType ?? "task",
+      },
+      runs: [],
+    }),
+    move_task: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: "Fix login",
+        status: input.status,
+        taskType: "task",
+      },
+      runs: [],
+    }),
+    config_set: (input) => ({ config: configSchema.parse(input.config) }),
+    ...overrides,
+  };
+}
+
+function mountBoard(options: {
+  config?: ThinFactoryConfig;
+  projects?: BoardProject[];
+  selectedProjectId?: string | null;
+  tasks?: BoardTask[];
+  rpc?: Partial<TestRpc>;
+  contextProjectId?: string | null;
+  threads?: NonNullable<RenderSlotOptions<typeof rpcContract>["threads"]>;
+} = {}): RenderedSlot {
+  const config = options.config ?? makeConfig();
+  const projects = options.projects ?? [makeProject()];
+  const defaultSelectedProjectId = projects[0]?.id ?? null;
+  const selectedProjectId =
+    options.selectedProjectId === undefined
+      ? defaultSelectedProjectId
+      : options.selectedProjectId;
+
+  return mountNav(
+    makeRpc({
+      config_get: () => ({ config }),
+      board_get: (input) => ({
+        projects,
+        selectedProjectId: input.projectId ?? selectedProjectId,
+        tasks: options.tasks ?? [],
+      }),
+      ...options.rpc,
+    }),
+    options.contextProjectId ?? "proj_ctx",
+    options.threads === undefined ? {} : { threads: options.threads },
+  );
+}
+
+function mountSettings(rpc: TestRpc) {
+  const slot = renderSlot(
+    app.settingsSections[0]!,
+    {},
+    { experimental_rpcContract: rpcContract, rpc },
+  );
+  slots.push(slot);
+  return slot;
+}
+
+function mountSettingsWith(
+  config: ThinFactoryConfig,
+  options: {
+    skills?: SkillOption[];
+    onSave?: (config: ThinFactoryConfig) => void;
+  } = {},
+) {
+  return mountSettings(
+    makeRpc({
+      config_get: () => ({ config }),
+      skills_list: () => ({ skills: options.skills ?? [] }),
+      config_set: (input) => {
+        const saved = configSchema.parse(input.config);
+        options.onSave?.(saved);
+        return { config: saved };
+      },
+    }),
+  );
+}
+
+describe("Thin Factory page", () => {
+  describe("project selection", () => {
+    const projects = [
+      makeProject({
+        id: "tp_ctx",
+        name: "Payments",
+        prefix: "PAY",
+        linkedBbProjectId: "proj_ctx",
+      }),
+      makeProject({ id: "tp_other", name: "Other", prefix: "OTH", linkedBbProjectId: null }),
+    ];
+
+    describe("when the context project is linked", () => {
+      let slot: RenderedSlot;
+      let projectSelect: HTMLSelectElement;
+      let boardCalls: Array<Record<string, unknown>>;
+
+      beforeEach(async () => {
+        boardCalls = [];
+        slot = mountNav(
+          makeRpc({
+            board_get: (input) => {
+              boardCalls.push(input as Record<string, unknown>);
+              return {
+                projects,
+                selectedProjectId:
+                  input.projectId ??
+                  (input.preferredBbProjectId === "proj_ctx" ? "tp_ctx" : "tp_ctx"),
+                tasks: [],
+              };
+            },
+          }),
+        );
+        projectSelect = (await slot.findByRole("combobox", {
+          name: "Tasks project",
+        })) as HTMLSelectElement;
+        await waitFor(() => expect(projectSelect.value).toBe("tp_ctx"));
+      });
+
+      it("requests the board with the linked BB project preference", () => {
+        expect(boardCalls[0]).toMatchObject({
+          projectId: null,
+          preferredBbProjectId: "proj_ctx",
+        });
+      });
+
+      it("selects the linked Tasks project", () => {
+        expect(projectSelect.value).toBe("tp_ctx");
+      });
+    });
+  });
+
+  describe("quick add", () => {
+    let config: ThinFactoryConfig;
+
+    beforeEach(() => {
+      config = makeConfig({
+        triggers: {
+          todo: [
+            makeTrigger({ id: "plan", name: "Plan the work" }),
+            makeTrigger({
+              id: "build",
+              name: "Build it",
+              prompt: { text: "Build it", mentions: [] },
+            }),
+          ],
+        },
+      });
+    });
+
+    describe("with the todo triggers configured", () => {
+      const projects = [
+        makeProject({
+          id: "tp_ctx",
+          name: "Payments",
+          prefix: "PAY",
+          linkedBbProjectId: "proj_ctx",
+        }),
+        makeProject({ id: "tp_other", name: "Other", prefix: "OTH", linkedBbProjectId: null }),
+      ];
+
+      let slot: RenderedSlot;
+      let projectSelect: HTMLSelectElement;
+      let statusSelect: HTMLSelectElement;
+      let boardCalls: Array<Record<string, unknown>>;
+      let quickAddCalls: Array<Record<string, unknown>>;
+
+      async function mountLinkedProject() {
+        boardCalls = [];
+        quickAddCalls = [];
+        slot = mountNav(
+          makeRpc({
+            config_get: () => ({ config }),
+            board_get: (input) => {
+              boardCalls.push(input as Record<string, unknown>);
+              return {
+                projects,
+                selectedProjectId: input.projectId ?? "tp_ctx",
+                tasks: [],
+              };
+            },
+            quick_add: (input) => {
+              quickAddCalls.push(input as Record<string, unknown>);
+              return {
+                task: {
+                  id: `task_${quickAddCalls.length}`,
+                  key: input.projectId === "tp_other" ? "OTH-1" : "PAY-1",
+                  title: "Fix checkout",
+                  status: input.status,
+                  taskType: input.taskType ?? "task",
+                },
+                runs: [],
+              };
+            },
+          }),
+        );
+        projectSelect = (await slot.findByRole("combobox", {
+          name: "Tasks project",
+        })) as HTMLSelectElement;
+        await waitFor(() => expect(projectSelect.value).toBe("tp_ctx"));
+        statusSelect = slot.getByRole("combobox", { name: "Initial status" }) as HTMLSelectElement;
+      }
+
+      beforeEach(async () => {
+        await mountLinkedProject();
+      });
+
+      it("initializes the initial status to backlog", () => {
+        expect(statusSelect.value).toBe("backlog");
+      });
+
+      describe("after selecting todo", () => {
+        beforeEach(() => {
+          fireEvent.change(statusSelect, { target: { value: "todo" } });
+        });
+
+        it("checks the triggers configured for the status", () => {
+          const planCheckbox = slot.getByRole("checkbox", {
+            name: "Plan the work",
+          }) as HTMLInputElement;
+          const buildCheckbox = slot.getByRole("checkbox", {
+            name: "Build it",
+          }) as HTMLInputElement;
+          expect(planCheckbox.checked).toBe(true);
+          expect(buildCheckbox.checked).toBe(true);
+        });
+
+        it("unchecks a trigger when clicked", () => {
+          const buildCheckbox = slot.getByRole("checkbox", {
+            name: "Build it",
+          }) as HTMLInputElement;
+          fireEvent.click(buildCheckbox);
+          expect(buildCheckbox.checked).toBe(false);
+        });
+
+        describe("when submitting a task", () => {
+          let prompt: HTMLTextAreaElement;
+
+          beforeEach(async () => {
+            const buildCheckbox = slot.getByRole("checkbox", {
+              name: "Build it",
+            }) as HTMLInputElement;
+            fireEvent.click(buildCheckbox);
+            prompt = slot.getByRole("textbox", { name: "Task prompt" }) as HTMLTextAreaElement;
+            fireEvent.change(prompt, { target: { value: "Fix checkout\nDetails here" } });
+            fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+            await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+          });
+
+          it("sends the prompt, selected status, and checked triggers", () => {
+            expect(quickAddCalls[0]).toEqual({
+              projectId: "tp_ctx",
+              prompt: "Fix checkout\nDetails here",
+              status: "todo",
+              taskType: "task",
+              triggerIds: ["plan"],
+            });
+          });
+
+          it("clears the prompt after creating the task", async () => {
+            await waitFor(() => expect(prompt.value).toBe(""));
+          });
+
+          it("announces the created task", async () => {
+            expect(await slot.findByText(/Created PAY-1/)).toBeTruthy();
+          });
+
+          it("refreshes the board for the selected project", async () => {
+            await waitFor(() =>
+              expect(boardCalls.some((call) => call.projectId === "tp_ctx")).toBe(true),
+            );
+          });
+        });
+      });
+
+      describe("after switching to the unlinked project", () => {
+        beforeEach(async () => {
+          fireEvent.change(statusSelect, { target: { value: "todo" } });
+          fireEvent.change(projectSelect, { target: { value: "tp_other" } });
+          await slot.findByText(/Link this Tasks project to a BB project in Tasks/);
+          await waitFor(() => expect(projectSelect.value).toBe("tp_other"));
+        });
+
+        it("shows the unlinked project hint", () => {
+          expect(slot.getByText(/Link this Tasks project to a BB project in Tasks/)).toBeTruthy();
+        });
+
+        it("disables triggers for the unlinked project", () => {
+          const planCheckbox = slot.getByRole("checkbox", {
+            name: "Plan the work",
+          }) as HTMLInputElement;
+          expect(planCheckbox.disabled).toBe(true);
+        });
+
+        describe("when submitting a task", () => {
+          beforeEach(async () => {
+            const prompt = slot.getByRole("textbox", { name: "Task prompt" });
+            fireEvent.change(prompt, { target: { value: "Write docs" } });
+            fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+            await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+          });
+
+          it("sends no trigger ids", () => {
+            expect(quickAddCalls[0]).toMatchObject({
+              projectId: "tp_other",
+              prompt: "Write docs",
+              status: "todo",
+              taskType: "task",
+              triggerIds: [],
+            });
+          });
+        });
+      });
+    });
+  });
+
+  describe("task type filtering", () => {
+    let slot: RenderedSlot;
+    let taskTypeSelect: HTMLSelectElement;
+    let quickAddCalls: Array<Record<string, unknown>>;
+
+    beforeEach(async () => {
+      quickAddCalls = [];
+      const config = makeConfig({
+        enabledStatuses: ["todo"],
+        triggers: {
+          todo: [
+            makeTrigger({ id: "task-plan", name: "Plan it", taskType: "task" }),
+            makeTrigger({
+              id: "bug-fix",
+              name: "Fix bug",
+              taskType: "bug",
+              prompt: { text: "Fix bug", mentions: [] },
+            }),
+          ],
+        },
+      });
+      slot = mountBoard({
+        config,
+        rpc: {
+          quick_add: (input) => {
+            quickAddCalls.push(input as Record<string, unknown>);
+            return {
+              task: {
+                id: "t1",
+                key: "TFT-1",
+                title: "Crash",
+                status: input.status,
+                taskType: input.taskType ?? "task",
+              },
+              runs: [],
+            };
+          },
+        },
+      });
+      taskTypeSelect = (await slot.findByRole("combobox", {
+        name: "Task type",
+      })) as HTMLSelectElement;
+      await slot.findByRole("checkbox", { name: "Plan it" });
+    });
+
+    it("shows and checks triggers matching the initial task type", () => {
+      expect(taskTypeSelect.value).toBe("task");
+      const planCheckbox = slot.getByRole("checkbox", {
+        name: "Plan it",
+      }) as HTMLInputElement;
+      expect(planCheckbox.checked).toBe(true);
+      expect(slot.queryByRole("checkbox", { name: "Fix bug" })).toBeNull();
+    });
+
+    describe("after selecting the bug task type", () => {
+      beforeEach(async () => {
+        fireEvent.change(taskTypeSelect, { target: { value: "bug" } });
+        await slot.findByRole("checkbox", { name: "Fix bug" });
+      });
+
+      it("shows the triggers for the selected task type checked", () => {
+        const bugCheckbox = slot.getByRole("checkbox", {
+          name: "Fix bug",
+        }) as HTMLInputElement;
+        expect(bugCheckbox.checked).toBe(true);
+      });
+
+      it("hides triggers for other task types", () => {
+        expect(slot.queryByRole("checkbox", { name: "Plan it" })).toBeNull();
+      });
+
+      describe("when submitting a task", () => {
+        beforeEach(async () => {
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Crash on checkout" },
+          });
+          fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+          await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+        });
+
+        it("sends the selected task type and matching trigger", () => {
+          expect(quickAddCalls[0]).toEqual({
+            projectId: "tp_1",
+            prompt: "Crash on checkout",
+            status: "todo",
+            taskType: "bug",
+            triggerIds: ["bug-fix"],
+          });
+        });
+      });
+    });
+  });
+
+  describe("board tasks", () => {
+    describe("task type badge", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          tasks: [
+            makeBoardTask({
+              id: "t1",
+              key: "TFT-1",
+              title: "Status icons",
+              status: "todo",
+              taskType: "bug",
+            }),
+          ],
+        });
+        await slot.findByText("Status icons");
+      });
+
+      it("renders the task type badge and color", () => {
+        const typeBadge = slot.getByRole("img", { name: "Bug task type" });
+        expect(typeBadge.getAttribute("data-task-type")).toBe("bug");
+        expect(typeBadge.getAttribute("style")).toContain("rgb(239, 68, 68)");
+      });
+    });
+
+    describe("run status icons", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        const task = makeBoardTask({
+          id: "t1",
+          key: "TFT-1",
+          title: "Status icons",
+          status: "todo",
+          taskType: "bug",
+          runs: [
+            makeBoardRun({
+              id: "run_running",
+              triggerId: "s1",
+              triggerName: "Working",
+              threadId: "thr_running",
+              createdAt: 1,
+            }),
+            makeBoardRun({
+              id: "run_done",
+              triggerId: "s2",
+              triggerName: "Finished",
+              threadId: "thr_done",
+              createdAt: 2,
+            }),
+            makeBoardRun({
+              id: "run_failed_thread",
+              triggerId: "s3",
+              triggerName: "Errored",
+              threadId: "thr_failed",
+              createdAt: 3,
+            }),
+            makeBoardRun({
+              id: "run_failed_spawn",
+              triggerId: "s4",
+              triggerName: "Spawn failed",
+              threadId: null,
+              state: "failed",
+              error: "spawn failed",
+              createdAt: 4,
+            }),
+          ],
+        });
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          tasks: [task],
+          threads: {
+            thr_running: makeThreadState("active"),
+            thr_done: makeThreadState("idle"),
+            thr_failed: makeThreadState("error"),
+          },
+        });
+        await slot.findByText("Status icons");
+      });
+
+      it("shows a spinner for running threads", () => {
+        const running = slot.getByRole("img", { name: "Running" });
+        expect(running.getAttribute("data-run-status")).toBe("running");
+        expect(running.className).toContain("animate-spin");
+      });
+
+      it("shows a success indicator for finished threads", () => {
+        const done = slot.getByRole("img", { name: "Done" });
+        expect(done.getAttribute("data-run-status")).toBe("done");
+        expect(done.className).toContain("bg-success");
+      });
+
+      it("shows failure indicators for failed threads and spawn failures", () => {
+        const failed = slot.getAllByRole("img", { name: "Failed" });
+        expect(failed).toHaveLength(2);
+        for (const icon of failed) {
+          expect(icon.getAttribute("data-run-status")).toBe("failed");
+          expect(icon.className).toContain("bg-destructive");
+        }
+      });
+    });
+
+    describe("thread links", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo", "done"] }),
+          tasks: [
+            makeBoardTask({
+              id: "t2",
+              key: "TFT-2",
+              title: "Ship it",
+              status: "done",
+              taskType: "research",
+              runs: [
+                makeBoardRun({
+                  id: "run_1",
+                  taskId: "t2",
+                  taskKey: "TFT-2",
+                  taskTitle: "Ship it",
+                  taskStatus: "done",
+                  triggerId: "s1",
+                  triggerName: "Review",
+                  threadId: "thr_9",
+                }),
+              ],
+            }),
+          ],
+        });
+        await slot.findByRole("button", {
+          name: "Open thread Review for TFT-2",
+        });
+      });
+
+      it("opens the thread in a split view", () => {
+        fireEvent.click(
+          slot.getByRole("button", {
+            name: "Open thread Review for TFT-2",
+          }),
+        );
+        expect(slot.inspection.navigateCalls).toEqual(
+          expect.arrayContaining([
+            { method: "toThread", threadId: "thr_9", options: { split: true } },
+          ]),
+        );
+      });
+    });
+
+    describe("moving a task", () => {
+      let slot: RenderedSlot;
+      let moveCalls: Array<Record<string, unknown>>;
+      let boardTasks: BoardTask[];
+
+      beforeEach(async () => {
+        moveCalls = [];
+        boardTasks = [
+          makeBoardTask({
+            id: "t1",
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: "todo",
+            taskType: "task",
+          }),
+        ];
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo", "done"] }),
+          rpc: {
+            board_get: () => ({
+              projects: [makeProject()],
+              selectedProjectId: "tp_1",
+              tasks: boardTasks,
+            }),
+            move_task: (input) => {
+              moveCalls.push(input as Record<string, unknown>);
+              boardTasks = boardTasks.map((task) =>
+                task.id === input.taskId ? { ...task, status: input.status } : task,
+              );
+              return {
+                task: {
+                  id: input.taskId,
+                  key: "TFT-1",
+                  title: "Fix checkout",
+                  status: input.status,
+                  taskType: "task",
+                },
+                runs: [],
+              };
+            },
+          },
+        });
+        await slot.findByText("Fix checkout");
+      });
+
+      describe("when moving the task to done", () => {
+        beforeEach(async () => {
+          const statusSelect = slot.getByRole("combobox", { name: "Status for TFT-1" });
+          fireEvent.change(statusSelect, { target: { value: "done" } });
+          await waitFor(() => expect(moveCalls).toHaveLength(1));
+        });
+
+        it("calls move_task with the task and target status", () => {
+          expect(moveCalls[0]).toEqual({ taskId: "t1", status: "done" });
+        });
+
+        it("moves the task card into the done column", async () => {
+          await waitFor(() => {
+            const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+            expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+          });
+        });
+      });
+    });
+
+    describe("realtime updates", () => {
+      let slot: RenderedSlot;
+      let boardCalls: number;
+
+      beforeEach(async () => {
+        boardCalls = 0;
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo", "done"] }),
+          rpc: {
+            board_get: () => {
+              boardCalls += 1;
+              return {
+                projects: [makeProject()],
+                selectedProjectId: "tp_1",
+                tasks: [],
+              };
+            },
+          },
+        });
+        await waitFor(() => expect(boardCalls).toBeGreaterThan(0));
+      });
+
+      it("refreshes the board when board-changed is emitted", async () => {
+        const callsBeforeRealtime = boardCalls;
+        await slot.behavior.emitRealtime("board-changed", { projectId: "tp_1" });
+        await waitFor(() => expect(boardCalls).toBeGreaterThan(callsBeforeRealtime));
+      });
+    });
+  });
+
+  describe("settings navigation", () => {
+    let slot: RenderedSlot;
+
+    beforeEach(async () => {
+      slot = mountBoard();
+      await slot.findByRole("button", { name: "Settings" });
+    });
+
+    it("opens settings from the header button", () => {
+      fireEvent.click(slot.getByRole("button", { name: "Settings" }));
+      expect(slot.inspection.navigateCalls).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ method: "experimental_toSettings" }),
+        ]),
+      );
+    });
+  });
+
+  describe("settings hint", () => {
+    describe("without a default model", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({
+            defaults: { providerId: "", model: "" },
+            enabledStatuses: ["backlog"],
+          }),
+        });
+        await slot.findByText(
+          /Choose a default provider and model in Settings before starting threads/,
+        );
+      });
+
+      it("shows a hint to configure defaults", () => {
+        expect(
+          slot.getByText(
+            /Choose a default provider and model in Settings before starting threads/,
+          ),
+        ).toBeTruthy();
+      });
+
+      it("opens settings from the hint", () => {
+        const settingsButtons = slot.getAllByRole("button", {
+          name: /Settings|Open settings/i,
+        });
+        expect(settingsButtons.length).toBeGreaterThan(0);
+        fireEvent.click(settingsButtons[settingsButtons.length - 1]!);
+        expect(slot.inspection.navigateCalls).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ method: "experimental_toSettings" }),
+          ]),
+        );
+      });
+    });
+  });
+});
+
+describe("Thin Factory settings", () => {
+  describe("thread defaults", () => {
+    let slot: RenderedSlot;
+    let saved: ThinFactoryConfig | null;
+
+    beforeEach(async () => {
+      saved = null;
+      slot = mountSettingsWith(makeConfig(), {
+        onSave: (config) => {
+          saved = config;
+        },
+      });
+      await slot.findByLabelText("Model");
+    });
+
+    describe("when saving updated model and permission defaults", () => {
+      beforeEach(async () => {
+        const modelInput = slot.getByLabelText("Model") as HTMLInputElement;
+        fireEvent.change(modelInput, { target: { value: "gpt-5.5" } });
+        await waitFor(() => expect(modelInput.value).toBe("gpt-5.5"));
+        fireEvent.click(slot.getByRole("button", { name: "Apply execution selection" }));
+        fireEvent.change(slot.getByLabelText("Permission mode"), { target: { value: "full" } });
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("shows a saved confirmation", async () => {
+        expect(await slot.findByText("Saved.")).toBeTruthy();
+      });
+
+      it("saves the updated defaults", () => {
+        expect(saved!.defaults).toMatchObject({
+          providerId: "codex",
+          model: "gpt-5.5",
+          permissionMode: "full",
+          serviceTier: "fast",
+        });
+      });
+    });
+  });
+
+  describe("status toggles", () => {
+    let slot: RenderedSlot;
+    let saved: ThinFactoryConfig | null;
+
+    beforeEach(async () => {
+      saved = null;
+      slot = mountSettingsWith(
+        makeConfig({
+          triggers: {
+            done: [
+              makeTrigger({
+                id: "done-trigger",
+                name: "Done check",
+                prompt: { text: "Verify it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+        {
+          onSave: (config) => {
+            saved = config;
+          },
+        },
+      );
+      await slot.findByRole("checkbox", { name: "Done" });
+    });
+
+    it("checks enabled statuses by default", () => {
+      const doneCheckbox = slot.getByRole("checkbox", { name: "Done" }) as HTMLInputElement;
+      expect(doneCheckbox.checked).toBe(true);
+    });
+
+    it("enables first-entry-only by default for existing triggers", () => {
+      const doneFirstEntry = slot.getByRole("checkbox", {
+        name: "Done trigger 1 only create a thread on first entry",
+      }) as HTMLInputElement;
+      expect(doneFirstEntry.checked).toBe(true);
+    });
+
+    describe("when an existing status trigger is edited and the status is disabled", () => {
+      beforeEach(async () => {
+        fireEvent.click(
+          slot.getByRole("checkbox", {
+            name: "Done trigger 1 only create a thread on first entry",
+          }),
+        );
+        fireEvent.click(slot.getByRole("checkbox", { name: "Done" }));
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("removes the status from enabled statuses", () => {
+        expect(saved!.enabledStatuses).not.toContain("done");
+        expect(saved!.enabledStatuses).toHaveLength(5);
+      });
+
+      it("preserves the hidden status triggers", () => {
+        expect(saved!.triggers.done).toHaveLength(1);
+        expect(saved!.triggers.done[0]).toMatchObject({
+          id: "done-trigger",
+          name: "Done check",
+          taskType: "task",
+          prompt: { text: "Verify it", mentions: [] },
+          firstEntryOnly: false,
+        });
+      });
+    });
+  });
+
+  describe("trigger editing", () => {
+    describe("adding a trigger", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountSettingsWith(makeConfig());
+        await slot.findByText("Triggers");
+        fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
+        await slot.findByLabelText("To do trigger 1 name");
+      });
+
+      it("uses the task type by default", () => {
+        const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+        expect(taskType.value).toBe("task");
+      });
+
+      it("checks first-entry-only by default", () => {
+        const firstEntry = slot.getByRole("checkbox", {
+          name: "To do trigger 1 only create a thread on first entry",
+        }) as HTMLInputElement;
+        expect(firstEntry.checked).toBe(true);
+      });
+    });
+
+    describe("saving an edited trigger", () => {
+      let saved: ThinFactoryConfig | null;
+
+      beforeEach(async () => {
+        saved = null;
+        const slot = mountSettingsWith(
+          makeConfig({
+            triggers: {
+              done: [
+                makeTrigger({
+                  id: "done-trigger",
+                  name: "Done check",
+                  prompt: { text: "Verify it", mentions: [] },
+                }),
+              ],
+            },
+          }),
+          {
+            onSave: (config) => {
+              saved = config;
+            },
+          },
+        );
+        await slot.findByRole("button", { name: "Add trigger for To do" });
+        fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
+        await slot.findByLabelText("To do trigger 1 task type");
+        fireEvent.change(slot.getByLabelText("To do trigger 1 task type"), {
+          target: { value: "bug" },
+        });
+        fireEvent.change(slot.getByLabelText("To do trigger 1 name"), {
+          target: { value: "Triage" },
+        });
+        fireEvent.click(
+          slot.getByRole("checkbox", {
+            name: "To do trigger 1 only create a thread on first entry",
+          }),
+        );
+        fireEvent.change(slot.getByLabelText("To do trigger 1 prompt"), {
+          target: { value: "Check the issue" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("saves trigger type, name, and first-entry flag", () => {
+        expect(saved!.triggers.todo[0]).toMatchObject({
+          name: "Triage",
+          taskType: "bug",
+          firstEntryOnly: false,
+        });
+      });
+
+      it("saves the edited prompt text", () => {
+        expect(saved!.triggers.todo[0]!.prompt.text).toBe("Check the issue");
+      });
+    });
+
+    describe("skill mentions", () => {
+      let slot: RenderedSlot;
+      let prompt: HTMLTextAreaElement;
+      let saved: ThinFactoryConfig | null;
+
+      beforeEach(async () => {
+        saved = null;
+        slot = mountSettingsWith(makeConfig(), {
+          skills: [
+            makeSkill("plan-the-work", "project", "Plan the work"),
+            makeSkill("review", "user", null),
+          ],
+          onSave: (config) => {
+            saved = config;
+          },
+        });
+        await slot.findByText("Triggers");
+        fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
+        prompt = (await slot.findByLabelText("To do trigger 1 prompt")) as HTMLTextAreaElement;
+        fireEvent.change(prompt, { target: { value: "Check the issue" } });
+        fireEvent.change(slot.getByLabelText("Add skill to To do trigger 1"), {
+          target: { value: "project:plan-the-work" },
+        });
+        await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+      });
+
+      it("inserts the skill mention into the prompt", () => {
+        expect(prompt.value).toContain("/plan-the-work");
+      });
+
+      it("shows a remove control for the inserted skill", () => {
+        expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
+      });
+
+      describe("when surrounding text is edited", () => {
+        beforeEach(() => {
+          fireEvent.change(prompt, { target: { value: `Please ${prompt.value}` } });
+        });
+
+        it("keeps the skill mention after editing the text", () => {
+          expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
+        });
+
+        describe("when saving", () => {
+          beforeEach(async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+            await waitFor(() => expect(saved).not.toBeNull());
+          });
+
+          it("saves the shifted mention range", () => {
+            const trigger = saved!.triggers.todo[0]!;
+            expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
+            expect(trigger.prompt.mentions).toHaveLength(1);
+            const mention = trigger.prompt.mentions[0]!;
+            expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+          });
+
+          it("saves the mention resource metadata", () => {
+            const trigger = saved!.triggers.todo[0]!;
+            expect(trigger.prompt.mentions[0]!.resource).toEqual({
+              kind: "command",
+              source: "skill",
+              trigger: "/",
+              name: "plan-the-work",
+              origin: "project",
+              label: "plan-the-work",
+              argumentHint: null,
+            });
+          });
+        });
+      });
+    });
+
+    describe("save validation", () => {
+      let slot: RenderedSlot;
+      let saveCount: number;
+
+      beforeEach(() => {
+        saveCount = 0;
+      });
+
+      describe("with an empty trigger prompt", () => {
+        beforeEach(async () => {
+          slot = mountSettingsWith(
+            makeConfig({
+              defaults: { providerId: "", model: "" },
+              enabledStatuses: ["backlog"],
+            }),
+            {
+              onSave: () => {
+                saveCount += 1;
+              },
+            },
+          );
+          await slot.findByText("Triggers");
+          fireEvent.click(slot.getByRole("button", { name: "Add trigger for Backlog" }));
+          fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        });
+
+        it("shows the empty prompt error", async () => {
+          expect(
+            await slot.findByText(/Fill in or remove empty trigger prompts before saving/),
+          ).toBeTruthy();
+        });
+
+        it("does not save the config", () => {
+          expect(saveCount).toBe(0);
+        });
+      });
+
+      describe("with an enabled trigger but no default model", () => {
+        beforeEach(async () => {
+          slot = mountSettingsWith(
+            makeConfig({
+              defaults: { providerId: "", model: "" },
+              enabledStatuses: ["backlog"],
+            }),
+            {
+              onSave: () => {
+                saveCount += 1;
+              },
+            },
+          );
+          await slot.findByText("Triggers");
+          fireEvent.click(slot.getByRole("button", { name: "Add trigger for Backlog" }));
+          fireEvent.change(slot.getByLabelText("Backlog trigger 1 prompt"), {
+            target: { value: "Do the work" },
+          });
+          fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        });
+
+        it("shows the missing defaults error", async () => {
+          expect(
+            await slot.findByText(/Choose a default provider and model before saving triggers/),
+          ).toBeTruthy();
+        });
+
+        it("does not save the config", () => {
+          expect(saveCount).toBe(0);
+        });
+      });
+    });
+  });
+});

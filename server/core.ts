@@ -1,0 +1,475 @@
+import { createHash } from "node:crypto";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { configSchema } from "./contract";
+import { spawnTrigger } from "./spawn";
+import {
+  DEFAULT_TASK_TYPE,
+  defaultConfig,
+  isDefaultsReady,
+  type BoardData,
+  type BoardProject,
+  type BoardRun,
+  type BoardTask,
+  type MutationResult,
+  type SkillOption,
+  type TaskStatus,
+  type TaskSummary,
+  type TaskType,
+  type ThinFactoryConfig,
+  type Trigger,
+} from "../shared/model";
+import { taskTitleFromPrompt } from "../shared/prompt";
+import { errorMessage } from "../shared/util";
+import { openStore } from "./store";
+import { createTasksClient, type TasksTask } from "./tasks";
+
+export interface BoardGetArgs {
+  projectId: string | null;
+  preferredBbProjectId?: string | null;
+}
+
+export interface QuickAddArgs {
+  projectId: string;
+  prompt: string;
+  status: TaskStatus;
+  taskType?: TaskType;
+  triggerIds: string[];
+}
+
+export interface MoveTaskArgs {
+  taskId: string;
+  status: TaskStatus;
+}
+
+export interface ReconcileResult {
+  seeded: boolean;
+  transitions: number;
+  runs: BoardRun[];
+}
+
+export interface ThinFactoryCore {
+  reconcile(): Promise<ReconcileResult>;
+  quickAdd(input: QuickAddArgs): Promise<MutationResult>;
+  moveTask(input: MoveTaskArgs): Promise<MutationResult>;
+  getBoard(input: BoardGetArgs): Promise<BoardData>;
+  getConfig(): Promise<ThinFactoryConfig>;
+  saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig>;
+  listSkills(): Promise<{ skills: SkillOption[] }>;
+  startWatcher(signal: AbortSignal): Promise<void>;
+}
+
+export interface CoreOptions {
+  pollMs?: number;
+  now?: () => number;
+}
+
+function createMutex() {
+  let tail: Promise<void> = Promise.resolve();
+  return function runExclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const result = tail.then(fn, fn);
+    tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout>;
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+function summarizeTask(
+  task: Pick<TasksTask, "id" | "key" | "title" | "status">,
+  taskType: TaskType,
+): TaskSummary {
+  return { id: task.id, key: task.key, title: task.title, status: task.status, taskType };
+}
+
+function triggersForTaskType(
+  triggers: readonly Trigger[],
+  taskType: TaskType,
+): Trigger[] {
+  return triggers.filter((trigger) => trigger.taskType === taskType);
+}
+
+function tasksSignature(tasks: readonly TasksTask[]): string {
+  const snapshot = [...tasks]
+    .sort((left, right) => left.id.localeCompare(right.id))
+    .map((task) => ({
+      id: task.id,
+      projectId: task.projectId,
+      key: task.key,
+      title: task.title,
+      description: task.description,
+      status: task.status,
+      priority: task.priority,
+      dueDate: task.dueDate,
+      parentTaskId: task.parentTaskId,
+      position: task.position,
+      updatedAt: task.updatedAt,
+      labelIds: task.labelIds,
+    }));
+  return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
+}
+
+export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFactoryCore {
+  const pollMs = options.pollMs ?? 5000;
+  const now = options.now ?? (() => Date.now());
+  const store = openStore(bb);
+  const tasks = createTasksClient(bb);
+  const runExclusive = createMutex();
+
+  async function readConfig(): Promise<ThinFactoryConfig> {
+    const stored = await bb.storage.kv.get<unknown>("config");
+    if (stored === undefined) return defaultConfig();
+    const parsed = configSchema.safeParse(stored);
+    if (!parsed.success) {
+      bb.log.warn("stored Thin Factory config is invalid; using defaults");
+      return defaultConfig();
+    }
+    return parsed.data;
+  }
+
+  async function getConfig(): Promise<ThinFactoryConfig> {
+    return readConfig();
+  }
+
+  async function saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig> {
+    const parsed = configSchema.parse(config);
+    await bb.storage.kv.set("config", parsed);
+    bb.realtime.publish("config-changed", { savedAt: now() });
+    bb.realtime.publish("board-changed", { reason: "config" });
+    return parsed;
+  }
+
+  const reconcile = () =>
+    runExclusive(async (): Promise<ReconcileResult> => {
+      const projectList = await tasks.listProjects();
+      const taskList = await tasks.listAllTasks();
+      const config = await readConfig();
+      const seeded = store.isSeeded();
+      const previousStates = store.loadTaskStates();
+      const previousSignature = store.getSignature();
+      const timestamp = now();
+      const signature = tasksSignature(taskList);
+      const stateRows = taskList.map((task) => ({
+        id: task.id,
+        projectId: task.projectId,
+        status: task.status,
+      }));
+
+      if (!seeded) {
+        store.replaceTaskStates(stateRows, timestamp);
+        for (const task of taskList) {
+          store.recordStatusEntry(task.id, task.status, timestamp);
+        }
+        store.markSeeded();
+        store.setSignature(signature);
+        bb.realtime.publish("board-changed", { reason: "tasks" });
+        return { seeded: true, transitions: 0, runs: [] };
+      }
+
+      const transitions = taskList.filter((task) => {
+        const previous = previousStates.get(task.id);
+        return previous === undefined || previous.status !== task.status;
+      });
+      store.replaceTaskStates(stateRows, timestamp);
+
+      const runs: BoardRun[] = [];
+      const projectById = new Map(projectList.map((project) => [project.id, project]));
+      const enabled = new Set(config.enabledStatuses);
+      const defaultsReady = isDefaultsReady(config.defaults);
+      const taskTypes = store.loadTaskTypes();
+
+      for (const task of transitions) {
+        const firstEntry = store.recordStatusEntry(task.id, task.status, timestamp);
+        if (!enabled.has(task.status)) continue;
+        const taskType = taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
+        const triggers = triggersForTaskType(config.triggers[task.status], taskType);
+        if (triggers.length === 0 || !defaultsReady) continue;
+        const project = projectById.get(task.projectId);
+        const linkedBbProjectId = project?.linkedBbProjectId ?? null;
+        if (linkedBbProjectId === null) continue;
+        for (const trigger of triggers) {
+          if (trigger.firstEntryOnly && !firstEntry) continue;
+          runs.push(
+            await spawnTrigger({
+              bb,
+              tasks,
+              store,
+              config,
+              bbProjectId: linkedBbProjectId,
+              task,
+              trigger,
+              now,
+            }),
+          );
+        }
+      }
+
+      store.setSignature(signature);
+      if (signature !== previousSignature || transitions.length > 0) {
+        bb.realtime.publish("board-changed", { reason: "tasks" });
+      }
+      return { seeded: false, transitions: transitions.length, runs };
+    });
+
+  const quickAdd = (input: QuickAddArgs) =>
+    runExclusive(async (): Promise<MutationResult> => {
+      const projectList = await tasks.listProjects();
+      const project = projectList.find((entry) => entry.id === input.projectId);
+      if (project === undefined) {
+        throw new Error(`Tasks project not found: ${input.projectId}`);
+      }
+      const config = await readConfig();
+      if (!config.enabledStatuses.includes(input.status)) {
+        throw new Error("That status is not enabled in Thin Factory settings.");
+      }
+      const taskType = input.taskType ?? DEFAULT_TASK_TYPE;
+      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
+      const requestedIds = new Set(input.triggerIds);
+      for (const triggerId of requestedIds) {
+        if (!triggers.some((trigger) => trigger.id === triggerId)) {
+          throw new Error(
+            "One of the selected triggers is no longer configured. Refresh and try again.",
+          );
+        }
+      }
+      const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
+      const title = taskTitleFromPrompt(input.prompt);
+      if (title === null) throw new Error("Write a task prompt first.");
+      const linkedBbProjectId = project.linkedBbProjectId;
+      if (selected.length > 0) {
+        if (!isDefaultsReady(config.defaults)) {
+          throw new Error(
+            "Choose a default provider and model in Settings before starting threads.",
+          );
+        }
+        if (linkedBbProjectId === null) {
+          throw new Error(
+            "Link this Tasks project to a BB project in Tasks before starting threads.",
+          );
+        }
+      }
+
+      const task = await tasks.createTask({
+        projectId: project.id,
+        title,
+        description: input.prompt.trim(),
+        status: input.status,
+      });
+      store.upsertTaskState(task, now());
+      store.recordStatusEntry(task.id, task.status, now());
+      store.setTaskType(task.id, taskType);
+
+      const runs: BoardRun[] = [];
+      if (selected.length > 0 && linkedBbProjectId !== null) {
+        for (const trigger of selected) {
+          runs.push(
+            await spawnTrigger({
+              bb,
+              tasks,
+              store,
+              config,
+              bbProjectId: linkedBbProjectId,
+              task,
+              trigger,
+              now,
+            }),
+          );
+        }
+      }
+      bb.realtime.publish("board-changed", { projectId: task.projectId });
+      return { task: summarizeTask(task, taskType), runs };
+    });
+
+  const moveTask = (input: MoveTaskArgs) =>
+    runExclusive(async (): Promise<MutationResult> => {
+      const config = await readConfig();
+      const current = await tasks.getTask(input.taskId);
+      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
+      if (current.status === input.status) {
+        store.upsertTaskState(current, now());
+        return { task: summarizeTask(current, taskType), runs: [] };
+      }
+
+      const updated = await tasks.updateTask({
+        taskId: input.taskId,
+        status: input.status,
+        authorName: "Thin Factory",
+      });
+      const entryTimestamp = now();
+      store.upsertTaskState(updated, entryTimestamp);
+      const firstEntry = store.recordStatusEntry(updated.id, updated.status, entryTimestamp);
+
+      const runs: BoardRun[] = [];
+      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
+      if (
+        config.enabledStatuses.includes(input.status) &&
+        triggers.length > 0 &&
+        isDefaultsReady(config.defaults)
+      ) {
+        const projectList = await tasks.listProjects();
+        const project = projectList.find((entry) => entry.id === updated.projectId);
+        const linkedBbProjectId = project?.linkedBbProjectId ?? null;
+        if (linkedBbProjectId !== null) {
+          for (const trigger of triggers) {
+            if (trigger.firstEntryOnly && !firstEntry) continue;
+            runs.push(
+              await spawnTrigger({
+                bb,
+                tasks,
+                store,
+                config,
+                bbProjectId: linkedBbProjectId,
+                task: updated,
+                trigger,
+                now,
+              }),
+            );
+          }
+        }
+      }
+      bb.realtime.publish("board-changed", { projectId: updated.projectId });
+      return { task: summarizeTask(updated, taskType), runs };
+    });
+
+  const getBoard = (input: BoardGetArgs) =>
+    runExclusive(async (): Promise<BoardData> => {
+      const projectList = await tasks.listProjects();
+      const projects: BoardProject[] = projectList.map((project) => ({
+        id: project.id,
+        name: project.name,
+        prefix: project.prefix,
+        linkedBbProjectId: project.linkedBbProjectId,
+      }));
+
+      let selectedProjectId: string | null = null;
+      if (input.projectId !== null) {
+        if (!projects.some((project) => project.id === input.projectId)) {
+          throw new Error(`Tasks project not found: ${input.projectId}`);
+        }
+        selectedProjectId = input.projectId;
+      } else {
+        const preferred = input.preferredBbProjectId ?? null;
+        if (preferred !== null) {
+          selectedProjectId =
+            projects.find((project) => project.linkedBbProjectId === preferred)?.id ?? null;
+        }
+        if (selectedProjectId === null) {
+          selectedProjectId =
+            projects.find((project) => project.linkedBbProjectId !== null)?.id ?? null;
+        }
+        if (selectedProjectId === null) {
+          selectedProjectId = projects[0]?.id ?? null;
+        }
+      }
+
+      const taskList =
+        selectedProjectId === null ? [] : await tasks.listAllTasks(selectedProjectId);
+      const taskTypes = store.loadTaskTypes();
+      const runsByTask = new Map<string, BoardRun[]>();
+      for (const run of store.listRuns()) {
+        const existing = runsByTask.get(run.taskId);
+        if (existing === undefined) runsByTask.set(run.taskId, [run]);
+        else existing.push(run);
+      }
+      const boardTasks: BoardTask[] = taskList.map((task) => ({
+        id: task.id,
+        projectId: task.projectId,
+        key: task.key,
+        title: task.title,
+        status: task.status,
+        taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+        runs: runsByTask.get(task.id) ?? [],
+      }));
+      return { projects, selectedProjectId, tasks: boardTasks };
+    });
+
+  const listSkills = async (): Promise<{ skills: SkillOption[] }> => {
+    let projectId: string | null = null;
+    try {
+      const projectList = await tasks.listProjects();
+      projectId =
+        projectList.find((project) => project.linkedBbProjectId !== null)?.linkedBbProjectId ??
+        null;
+    } catch {
+      projectId = null;
+    }
+    if (projectId === null) {
+      const projects = await bb.sdk.projects.list({ includePersonal: true });
+      const personal = projects.find(
+        (project) => (project as { kind?: string }).kind === "personal",
+      );
+      projectId = (personal ?? projects[0])?.id ?? null;
+    }
+    if (projectId === null) return { skills: [] };
+
+    const { skills: rawSkills } = await bb.sdk.skills.list({
+      projectId,
+      environmentId: null,
+    });
+    const seen = new Set<string>();
+    const skills: SkillOption[] = [];
+    for (const skill of rawSkills) {
+      const origin: SkillOption["origin"] = skill.scope.endsWith("-project")
+        ? "project"
+        : "user";
+      const key = `${origin}:${skill.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      skills.push({ name: skill.name, description: skill.description, origin });
+    }
+    skills.sort(
+      (left, right) =>
+        left.name.localeCompare(right.name) || left.origin.localeCompare(right.origin),
+    );
+    return { skills };
+  };
+
+  async function startWatcher(signal: AbortSignal): Promise<void> {
+    let lastWarning: string | null = null;
+    while (!signal.aborted) {
+      try {
+        await reconcile();
+        lastWarning = null;
+      } catch (cause) {
+        const message = errorMessage(cause);
+        if (message !== lastWarning) {
+          bb.log.warn(`task watch failed: ${message}`);
+          lastWarning = message;
+        }
+      }
+      if (signal.aborted) break;
+      await abortableSleep(pollMs, signal);
+    }
+  }
+
+  return {
+    reconcile,
+    quickAdd,
+    moveTask,
+    getBoard,
+    getConfig,
+    saveConfig,
+    listSkills,
+    startWatcher,
+  };
+}

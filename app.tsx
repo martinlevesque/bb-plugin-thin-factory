@@ -1,13 +1,6 @@
-// bb-plugin-thin-factory — a BB plugin frontend entry.
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
-
-function ThinFactoryPage() {
-  return (
-    <div className="flex h-full min-h-0 flex-1 items-center justify-center overflow-y-auto">
-      <p className="text-2xl font-medium">hello</p>
-    </div>
-  );
-}
+import { ThinFactoryPage } from "./app/board-page";
+import { ThinFactorySettings } from "./app/settings-page";
 
 export default definePluginApp((app) => {
   app.slots.navPanel({
@@ -16,5 +9,12 @@ export default definePluginApp((app) => {
     icon: "thin-factory/robot-factory",
     path: "thin-factory",
     component: ThinFactoryPage,
+  });
+  app.slots.settingsSection({
+    id: "thin-factory",
+    title: "Thin Factory",
+    description:
+      "Default model, statuses, and the triggers that start threads when a task enters a status.",
+    component: ThinFactorySettings,
   });
 });

@@ -39,5 +39,8 @@
     "react-dom": "^19.3.1",
     "typescript": "^5.7.0",
     "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   }
 }

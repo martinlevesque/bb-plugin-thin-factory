@@ -1,0 +1,186 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import type { TaskStatus } from "../shared/model";
+import { errorMessage } from "../shared/util";
+
+export const TASKS_UNAVAILABLE_MESSAGE =
+  "The Tasks plugin must be installed and enabled to use Thin Factory.";
+
+export interface TasksProject {
+  id: string;
+  name: string;
+  prefix: string;
+  linkedBbProjectId: string | null;
+  color: string;
+  folderId: string | null;
+  nextTaskNumber: number;
+  createdAt: string;
+}
+
+export interface TasksTask {
+  id: string;
+  projectId: string;
+  number: number;
+  key: string;
+  title: string;
+  description: string;
+  status: TaskStatus;
+  priority: string;
+  dueDate: string | null;
+  parentTaskId: string | null;
+  position: number;
+  createdAt: string;
+  updatedAt: string;
+  labelIds: string[];
+}
+
+const taskStatusSchema = z.enum([
+  "backlog",
+  "todo",
+  "in_progress",
+  "in_review",
+  "done",
+  "canceled",
+]);
+
+const projectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  prefix: z.string(),
+  linkedBbProjectId: z.string().nullable(),
+  color: z.string(),
+  folderId: z.string().nullable(),
+  nextTaskNumber: z.number(),
+  createdAt: z.string(),
+});
+
+const taskSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  number: z.number(),
+  key: z.string(),
+  title: z.string(),
+  description: z.string(),
+  status: taskStatusSchema,
+  priority: z.string(),
+  dueDate: z.string().nullable(),
+  parentTaskId: z.string().nullable(),
+  position: z.number(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  labelIds: z.array(z.string()),
+});
+
+const taskResultSchema = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), task: taskSchema }),
+  z.object({
+    ok: z.literal(false),
+    error: z.object({ code: z.string(), message: z.string() }),
+  }),
+]);
+
+const projectsSchema = z.object({ projects: z.array(projectSchema) });
+const tasksSchema = z.object({ tasks: z.array(taskSchema) });
+const taskSchemaNullable = z.object({ task: taskSchema.nullable() });
+const attachedSchema = z.object({ threadId: z.string() });
+
+function translateTasksError(cause: unknown): Error {
+  const record =
+    typeof cause === "object" && cause !== null
+      ? (cause as { code?: unknown; serverCode?: unknown })
+      : {};
+  if (record.code === "plugin_not_found" || record.code === "plugin_not_running") {
+    return new Error(TASKS_UNAVAILABLE_MESSAGE);
+  }
+  const message = errorMessage(cause);
+  if (
+    /\btasks\b/i.test(message) &&
+    /(not installed|not found|not enabled|disabled|not running|not loaded|unavailable)/i.test(
+      message,
+    )
+  ) {
+    return new Error(TASKS_UNAVAILABLE_MESSAGE);
+  }
+  return cause instanceof Error ? cause : new Error(message);
+}
+
+export function createTasksClient(bb: BbPluginApi) {
+  async function call<T>(
+    method: string,
+    input: unknown,
+    outputSchema: z.ZodType<T>,
+  ): Promise<T> {
+    try {
+      return await bb.sdk.plugins.callRpc({
+        pluginId: "tasks",
+        method,
+        input: input as never,
+        outputSchema,
+      });
+    } catch (cause) {
+      throw translateTasksError(cause);
+    }
+  }
+
+  function unwrapTask(result: z.infer<typeof taskResultSchema>): TasksTask {
+    if (!result.ok) throw new Error(result.error.message);
+    return result.task;
+  }
+
+  return {
+    async listProjects(): Promise<TasksProject[]> {
+      const { projects } = await call("listProjects", {}, projectsSchema);
+      return projects;
+    },
+    async listAllTasks(projectId?: string): Promise<TasksTask[]> {
+      const input = projectId === undefined ? {} : { projectId };
+      const { tasks } = await call("listAllTasks", input, tasksSchema);
+      return tasks;
+    },
+    async getTask(taskId: string): Promise<TasksTask | null> {
+      const { task } = await call("getTask", { taskId }, taskSchemaNullable);
+      return task;
+    },
+    async createTask(input: {
+      projectId: string;
+      title: string;
+      description: string;
+      status: TaskStatus;
+    }): Promise<TasksTask> {
+      return unwrapTask(
+        await call(
+          "createTask",
+          {
+            projectId: input.projectId,
+            title: input.title,
+            description: input.description,
+            status: input.status,
+          },
+          taskResultSchema,
+        ),
+      );
+    },
+    async updateTask(input: {
+      taskId: string;
+      status: TaskStatus;
+      authorName: string;
+    }): Promise<TasksTask> {
+      return unwrapTask(
+        await call(
+          "updateTask",
+          {
+            taskId: input.taskId,
+            status: input.status,
+            authorName: input.authorName,
+          },
+          taskResultSchema,
+        ),
+      );
+    },
+    async attachThread(taskId: string, threadId: string): Promise<void> {
+      await call("taskThreadsAttach", { taskId, threadId }, attachedSchema);
+    },
+  };
+}
+
+export type TasksClient = ReturnType<typeof createTasksClient>;

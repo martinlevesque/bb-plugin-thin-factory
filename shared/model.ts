@@ -1,0 +1,159 @@
+export const TASK_STATUSES = [
+  "backlog",
+  "todo",
+  "in_progress",
+  "in_review",
+  "done",
+  "canceled",
+] as const;
+
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+export const PERMISSION_MODES = ["accept-edits", "auto", "full"] as const;
+export type PermissionMode = (typeof PERMISSION_MODES)[number];
+
+export const TASK_TYPES = ["task", "bug", "pr_review", "research"] as const;
+
+export type TaskType = (typeof TASK_TYPES)[number];
+
+export const DEFAULT_TASK_TYPE: TaskType = "task";
+
+export function isTaskType(value: unknown): value is TaskType {
+  return typeof value === "string" && (TASK_TYPES as readonly string[]).includes(value);
+}
+
+export function taskTypeOrDefault(value: unknown): TaskType {
+  return isTaskType(value) ? value : DEFAULT_TASK_TYPE;
+}
+
+export type SkillOrigin = "project" | "user";
+
+export interface SkillOption {
+  name: string;
+  description: string | null;
+  origin: SkillOrigin;
+}
+
+export interface PromptSkillMentionResource {
+  kind: "command";
+  source: "skill";
+  trigger: "/" | "$";
+  name: string;
+  origin: "builtin" | "project" | "user";
+  label: string;
+  argumentHint: string | null;
+}
+
+export interface PromptMention {
+  start: number;
+  end: number;
+  resource: PromptSkillMentionResource;
+}
+
+export interface PromptDraft {
+  text: string;
+  mentions: PromptMention[];
+}
+
+export interface Trigger {
+  id: string;
+  name: string;
+  taskType: TaskType;
+  prompt: PromptDraft;
+  firstEntryOnly: boolean;
+}
+
+export interface ThreadDefaults {
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+  serviceTier?: string;
+  permissionMode: PermissionMode;
+}
+
+export interface ThinFactoryConfig {
+  defaults: ThreadDefaults;
+  enabledStatuses: TaskStatus[];
+  triggers: Record<TaskStatus, Trigger[]>;
+}
+
+export interface BoardRun {
+  id: string;
+  taskId: string;
+  taskKey: string;
+  taskTitle: string;
+  taskStatus: TaskStatus;
+  triggerId: string;
+  triggerName: string;
+  threadId: string | null;
+  state: "started" | "failed";
+  error: string | null;
+  createdAt: number;
+}
+
+export interface BoardTask {
+  id: string;
+  projectId: string;
+  key: string;
+  title: string;
+  status: TaskStatus;
+  taskType: TaskType;
+  createdAt: string;
+  updatedAt: string;
+  runs: BoardRun[];
+}
+
+export interface BoardProject {
+  id: string;
+  name: string;
+  prefix: string;
+  linkedBbProjectId: string | null;
+}
+
+export interface BoardData {
+  projects: BoardProject[];
+  selectedProjectId: string | null;
+  tasks: BoardTask[];
+}
+
+export interface TaskSummary {
+  id: string;
+  key: string;
+  title: string;
+  status: TaskStatus;
+  taskType: TaskType;
+}
+
+export interface MutationResult {
+  task: TaskSummary;
+  runs: BoardRun[];
+}
+
+export function defaultConfig(): ThinFactoryConfig {
+  return {
+    defaults: {
+      providerId: "",
+      model: "",
+      reasoningLevel: "medium",
+      permissionMode: "auto",
+    },
+    enabledStatuses: [...TASK_STATUSES],
+    triggers: {
+      backlog: [],
+      todo: [],
+      in_progress: [],
+      in_review: [],
+      done: [],
+      canceled: [],
+    },
+  };
+}
+
+export function isDefaultsReady(defaults: Pick<ThreadDefaults, "providerId" | "model">): boolean {
+  return defaults.providerId.trim() !== "" && defaults.model.trim() !== "";
+}
+
+export function enabledStatusesInOrder(config: Pick<ThinFactoryConfig, "enabledStatuses">): TaskStatus[] {
+  const enabled = new Set(config.enabledStatuses);
+  return TASK_STATUSES.filter((status) => enabled.has(status));
+}

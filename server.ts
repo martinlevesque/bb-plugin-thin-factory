@@ -1,7 +1,23 @@
-// bb-plugin-thin-factory — a BB plugin backend entry.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { rpcContract } from "./server/contract";
+import { createCore } from "./server/core";
 
 export default async function plugin(bb: BbPluginApi) {
+  const core = createCore(bb);
+
+  bb.rpc.register(rpcContract, {
+    config_get: async () => ({ config: await core.getConfig() }),
+    config_set: async (input) => ({ config: await core.saveConfig(input.config) }),
+    skills_list: () => core.listSkills(),
+    board_get: (input) => core.getBoard(input),
+    quick_add: (input) => core.quickAdd(input),
+    move_task: (input) => core.moveTask(input),
+  });
+
+  bb.background.service("task-watch", {
+    start: (signal) => core.startWatcher(signal),
+  });
+
   bb.log.info("loaded");
 
   bb.onDispose(() => {

@@ -1,0 +1,24 @@
+import type { TaskStatus, TaskType } from "../shared/model";
+
+export const STATUS_LABELS: Record<TaskStatus, string> = {
+  backlog: "Backlog",
+  todo: "To do",
+  in_progress: "In progress",
+  in_review: "In review",
+  done: "Done",
+  canceled: "Canceled",
+};
+
+export const TASK_TYPE_LABELS: Record<TaskType, string> = {
+  task: "Task",
+  bug: "Bug",
+  pr_review: "PR Review",
+  research: "Research",
+};
+
+export const TASK_TYPE_COLORS: Record<TaskType, string> = {
+  task: "#3b82f6",
+  bug: "#ef4444",
+  pr_review: "#a855f7",
+  research: "#f59e0b",
+};
