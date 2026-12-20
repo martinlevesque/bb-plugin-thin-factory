@@ -1,3 +1,4 @@
+// RPC contracts define the typed method schemas shared between the server and app.
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
@@ -6,7 +7,7 @@ import {
   TASK_STATUSES,
   TASK_TYPES,
   isDefaultsReady,
-} from "./shared";
+} from "../shared/model";
 
 const taskStatusSchema = z.enum(TASK_STATUSES);
 const taskTypeSchema = z.enum(TASK_TYPES);

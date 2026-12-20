@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { errorMessage, type TaskStatus } from "./shared";
+import type { TaskStatus } from "../shared/model";
+import { errorMessage } from "../shared/util";
 
 export const TASKS_UNAVAILABLE_MESSAGE =
   "The Tasks plugin must be installed and enabled to use Thin Factory.";

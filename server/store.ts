@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isTaskType, type BoardRun, type TaskStatus, type TaskType } from "./shared";
+import { isTaskType, type BoardRun, type TaskStatus, type TaskType } from "../shared/model";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 

@@ -1,0 +1,1867 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createCore } from "../../server/core";
+import {
+  TASK_STATUSES,
+  type SkillOption,
+  type TaskStatus,
+  type ThinFactoryConfig,
+} from "../../shared/model";
+import {
+  TASKS_UNAVAILABLE_MESSAGE,
+  type TasksProject,
+  type TasksTask,
+} from "../../server/tasks";
+import { makeConfig, makeProject, makeTrigger, makeTask } from "../fixtures";
+
+type Core = ReturnType<typeof createCore>;
+type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
+type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
+type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
+type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
+
+let hosts: FakePluginHost[] = [];
+
+afterEach(async () => {
+  for (const host of hosts) await host.harness.lifecycle.dispose();
+  hosts = [];
+});
+
+interface Control {
+  failSpawn: ((args: unknown) => Error | null) | null;
+  failAttach: boolean;
+  failListProjects: unknown;
+  failListAll: unknown;
+}
+
+async function setup(
+  options: {
+    config?: ThinFactoryConfig;
+    projects?: TasksProject[];
+    tasks?: TasksTask[];
+  } = {},
+) {
+  const projects = options.projects ? [...options.projects] : [makeProject()];
+  let taskList = options.tasks ? [...options.tasks] : [];
+  const attachCalls: Array<{ taskId: string; threadId: string }> = [];
+  const createInputs: Array<Record<string, unknown>> = [];
+  const updateInputs: Array<Record<string, unknown>> = [];
+  const spawnCalls: Array<Record<string, unknown>> = [];
+  const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
+  const control: Control = {
+    failSpawn: null,
+    failAttach: false,
+    failListProjects: null,
+    failListAll: null,
+  };
+
+  const host = createFakePluginHost({
+    pluginId: "thin-factory",
+    sdk: {
+      plugins: {
+        callRpc: async (args) => {
+          const input = (args.input ?? {}) as Record<string, unknown>;
+          rpcCalls.push({ method: args.method, input });
+          if (args.method === "listProjects") {
+            if (control.failListProjects !== null) throw control.failListProjects;
+            return { projects };
+          }
+          if (args.method === "listAllTasks") {
+            if (control.failListAll !== null) throw control.failListAll;
+            const projectId = input.projectId;
+            return {
+              tasks:
+                projectId === undefined
+                  ? taskList
+                  : taskList.filter((task) => task.projectId === projectId),
+            };
+          }
+          if (args.method === "getTask") {
+            return { task: taskList.find((task) => task.id === input.taskId) ?? null };
+          }
+          if (args.method === "createTask") {
+            createInputs.push(input);
+            const project = projects.find((entry) => entry.id === input.projectId);
+            if (project === undefined) {
+              return {
+                ok: false,
+                error: { code: "project_not_found", message: "Project not found" },
+              };
+            }
+            const number = project.nextTaskNumber;
+            project.nextTaskNumber += 1;
+            const stamp = `2026-01-01T00:00:${String(number).padStart(2, "0")}.000Z`;
+            const task = makeTask({
+              id: `task_${number}`,
+              projectId: project.id,
+              number,
+              key: `${project.prefix}-${number}`,
+              title: String(input.title),
+              description: String(input.description ?? ""),
+              status: input.status as TaskStatus,
+              position: number,
+              createdAt: stamp,
+              updatedAt: stamp,
+            });
+            taskList.push(task);
+            return { ok: true, task };
+          }
+          if (args.method === "updateTask") {
+            updateInputs.push(input);
+            const existing = taskList.find((task) => task.id === input.taskId);
+            if (existing === undefined) {
+              return {
+                ok: false,
+                error: { code: "task_not_found", message: "Task not found" },
+              };
+            }
+            const updated: TasksTask = {
+              ...existing,
+              status: input.status as TaskStatus,
+              updatedAt: "2026-01-02T00:00:00.000Z",
+            };
+            taskList = taskList.map((task) => (task.id === updated.id ? updated : task));
+            return { ok: true, task: updated };
+          }
+          if (args.method === "taskThreadsAttach") {
+            if (control.failAttach) throw new Error("attach failed");
+            attachCalls.push({
+              taskId: String(input.taskId),
+              threadId: String(input.threadId),
+            });
+            return { threadId: String(input.threadId) };
+          }
+          throw new Error(`unexpected tasks rpc method: ${args.method}`);
+        },
+      },
+      threads: {
+        spawn: async (args) => {
+          spawnCalls.push(args as unknown as Record<string, unknown>);
+          const failure = control.failSpawn?.(args);
+          if (failure) throw failure;
+          return { id: `thr_${spawnCalls.length}` };
+        },
+      },
+    },
+  });
+  hosts.push(host);
+  const core = createCore(host.bb);
+  if (options.config !== undefined) await core.saveConfig(options.config);
+
+  return {
+    host,
+    core,
+    control,
+    projects,
+    attachCalls,
+    createInputs,
+    updateInputs,
+    spawnCalls,
+    rpcCalls,
+    get tasks() {
+      return taskList;
+    },
+    pushTask(task: TasksTask) {
+      taskList.push(task);
+    },
+    setTaskStatus(taskId: string, status: TaskStatus) {
+      taskList = taskList.map((task) => (task.id === taskId ? { ...task, status } : task));
+    },
+  };
+}
+
+type CoreTestContext = Awaited<ReturnType<typeof setup>>;
+
+async function captureError(promise: Promise<unknown>): Promise<Error | null> {
+  try {
+    await promise;
+    return null;
+  } catch (cause) {
+    return cause instanceof Error ? cause : new Error(String(cause));
+  }
+}
+
+function makeTodoTriggersConfig() {
+  return makeConfig({
+    triggers: {
+      todo: [
+        makeTrigger({ id: "s1", name: "Plan it" }),
+        makeTrigger({ id: "s2", name: "Build it", prompt: { text: "Build it", mentions: [] } }),
+      ],
+    },
+  });
+}
+
+describe("reconcile", () => {
+  describe("with todo triggers configured", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeTodoTriggersConfig(),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+    });
+
+    describe("initial baseline", () => {
+      let first: ReconcileResult;
+
+      beforeEach(async () => {
+        first = await ctx.core.reconcile();
+      });
+
+      it("seeds the baseline without spawning", () => {
+        expect(first).toEqual({ seeded: true, transitions: 0, runs: [] });
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+
+      describe("on a repeated reconcile", () => {
+        let unchanged: ReconcileResult;
+
+        beforeEach(async () => {
+          unchanged = await ctx.core.reconcile();
+        });
+
+        it("reports no transitions or runs", () => {
+          expect(unchanged).toEqual({ seeded: false, transitions: 0, runs: [] });
+        });
+
+        it("does not spawn threads", () => {
+          expect(ctx.spawnCalls).toHaveLength(0);
+        });
+      });
+    });
+
+    describe("when a new task enters an enabled status", () => {
+      let third: ReconcileResult;
+
+      beforeEach(async () => {
+        await ctx.core.reconcile();
+        ctx.pushTask(
+          makeTask({
+            id: "t2",
+            number: 2,
+            key: "TFT-2",
+            title: "New work",
+            description: "Do it",
+            status: "todo",
+            position: 2,
+          }),
+        );
+        third = await ctx.core.reconcile();
+      });
+
+      it("starts every enabled trigger for the new task", () => {
+        expect(third.seeded).toBe(false);
+        expect(third.transitions).toBe(1);
+        expect(third.runs.map((run) => [run.state, run.threadId, run.triggerId])).toEqual([
+          ["started", "thr_1", "s1"],
+          ["started", "thr_2", "s2"],
+        ]);
+        expect(ctx.spawnCalls).toHaveLength(2);
+      });
+
+      it("spawns threads with the configured defaults", () => {
+        expect(ctx.spawnCalls[0]).toMatchObject({
+          projectId: "proj_1",
+          environment: { type: "project-default" },
+          providerId: "codex",
+          model: "gpt-5",
+          reasoningLevel: "high",
+          serviceTier: "fast",
+          permissionMode: "auto",
+          title: "TFT-2 · Plan it",
+        });
+      });
+
+      it("sends the trigger prompt with its skill mention", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{
+          type: string;
+          text: string;
+          mentions: Array<Record<string, unknown>>;
+        }>;
+        expect(input).toHaveLength(1);
+        expect(input[0]).toEqual({
+          type: "text",
+          text: expect.stringContaining("/plan-the-work do the work\n\nTask TFT-2 — New work"),
+          mentions: [
+            {
+              start: 0,
+              end: "/plan-the-work".length,
+              resource: {
+                kind: "command",
+                source: "skill",
+                trigger: "/",
+                name: "plan-the-work",
+                origin: "project",
+                label: "plan-the-work",
+                argumentHint: null,
+              },
+            },
+          ],
+        });
+      });
+
+      it("includes task details and bb tasks instructions in the prompt", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{ text: string }>;
+        expect(input[0]!.text).toContain("Do it");
+        expect(input[0]!.text).toContain("bb tasks show TFT-2");
+        expect(input[0]!.text).toContain("bb tasks comment TFT-2");
+        expect(input[0]!.text).not.toContain("bb tasks update TFT-2 --status");
+        expect(input[0]!.text).toContain("Do not change the task's status");
+      });
+
+      it("attaches spawned threads to the task", () => {
+        expect(ctx.attachCalls).toEqual([
+          { taskId: "t2", threadId: "thr_1" },
+          { taskId: "t2", threadId: "thr_2" },
+        ]);
+      });
+
+      describe("on the next reconcile", () => {
+        let next: ReconcileResult;
+
+        beforeEach(async () => {
+          next = await ctx.core.reconcile();
+        });
+
+        it("does not spawn again", () => {
+          expect(next).toMatchObject({ transitions: 0, runs: [] });
+          expect(ctx.spawnCalls).toHaveLength(2);
+        });
+      });
+
+      it("emits a board-changed realtime signal", () => {
+        expect(
+          ctx.host.harness.inspection.realtimeSignals.filter(
+            (signal) => signal.channel === "board-changed",
+          ).length,
+        ).toBeGreaterThan(0);
+      });
+    });
+  });
+
+  describe("status transitions", () => {
+    let ctx: CoreTestContext;
+    const unlinked = makeProject({
+      id: "tp_2",
+      name: "Unlinked",
+      prefix: "UNL",
+      linkedBbProjectId: null,
+    });
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo", "in_progress", "done"],
+          triggers: {
+            todo: [makeTrigger({ id: "s_todo" })],
+            in_progress: [makeTrigger({ id: "s_ip" })],
+            in_review: [makeTrigger({ id: "s_review" })],
+            done: [makeTrigger({ id: "s_done" })],
+          },
+        }),
+        projects: [makeProject(), unlinked],
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+    });
+
+    it("does not spawn during the baseline", () => {
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    describe("when tasks enter disabled or unlinked targets", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.pushTask(
+          makeTask({ id: "t2", projectId: "tp_2", key: "UNL-1", status: "todo" }),
+        );
+        ctx.setTaskStatus("t1", "in_review");
+        result = await ctx.core.reconcile();
+      });
+
+      it("counts the status transitions", () => {
+        expect(result.transitions).toBe(2);
+      });
+
+      it("does not spawn triggers for disabled statuses or unlinked projects", () => {
+        expect(result.runs).toHaveLength(0);
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+
+    describe("when a linked task enters an enabled status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "in_progress");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts the status trigger", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["s_ip"]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when the status does not change", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "in_progress");
+        await ctx.core.reconcile();
+        result = await ctx.core.reconcile();
+      });
+
+      it("does not run triggers again", () => {
+        expect(result.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when a linked task enters another enabled status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "in_progress");
+        await ctx.core.reconcile();
+        ctx.setTaskStatus("t1", "done");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts the done trigger", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["s_done"]);
+      });
+
+      it("uses the trigger name in the thread title", () => {
+        expect(ctx.spawnCalls.map((call) => call.title)).toEqual([
+          "TFT-1 · Plan it",
+          "TFT-1 · Plan it",
+        ]);
+      });
+    });
+  });
+
+  describe("first-entry-only triggers", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "once",
+                name: "Once",
+                prompt: { text: "Once", mentions: [] },
+                firstEntryOnly: true,
+              }),
+              makeTrigger({
+                id: "always",
+                name: "Always",
+                prompt: { text: "Always", mentions: [] },
+                firstEntryOnly: false,
+              }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "backlog" })],
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("on the first entry into the status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "todo");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts both first-entry-only and repeatable triggers", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["once", "always"]);
+      });
+    });
+
+    describe("on a later entry into the status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "todo");
+        await ctx.core.reconcile();
+        ctx.setTaskStatus("t1", "backlog");
+        await ctx.core.reconcile();
+        ctx.setTaskStatus("t1", "todo");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts only repeatable triggers", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["always"]);
+      });
+
+      it("has started three threads across both entries", () => {
+        expect(ctx.spawnCalls).toHaveLength(3);
+      });
+    });
+  });
+
+  describe("trigger filtering on transitions", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo"],
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "task-plan",
+                name: "Plan",
+                taskType: "task",
+                prompt: { text: "Plan", mentions: [] },
+              }),
+              makeTrigger({
+                id: "bug-fix",
+                name: "Fix bug",
+                taskType: "bug",
+                prompt: { text: "Fix bug", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when a bug task enters the status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        const created = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Crash",
+          status: "backlog",
+          taskType: "bug",
+          triggerIds: [],
+        });
+        ctx.setTaskStatus(created.task.id, "todo");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts only the bug trigger", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+      });
+    });
+
+    describe("when a task with the default type enters the status", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        ctx.pushTask(
+          makeTask({
+            id: "t_direct",
+            number: 2,
+            key: "TFT-2",
+            title: "Direct task",
+            status: "todo",
+            position: 2,
+          }),
+        );
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts only the task trigger", () => {
+        expect(result.runs.map((run) => run.triggerId)).toEqual(["task-plan"]);
+      });
+    });
+  });
+
+  describe("recording status entries without runnable triggers", () => {
+    let ctx: CoreTestContext;
+    let firstEntry: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog"],
+          triggers: {
+            todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "backlog" })],
+      });
+      await ctx.core.reconcile();
+      ctx.setTaskStatus("t1", "todo");
+      firstEntry = await ctx.core.reconcile();
+    });
+
+    it("does not run triggers for a disabled status", () => {
+      expect(firstEntry.runs).toEqual([]);
+    });
+
+    describe("after enabling the status and re-entering", () => {
+      let reentry: ReconcileResult;
+
+      beforeEach(async () => {
+        await ctx.core.saveConfig(
+          makeConfig({
+            enabledStatuses: ["backlog", "todo"],
+            triggers: {
+              todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
+            },
+          }),
+        );
+        ctx.setTaskStatus("t1", "backlog");
+        await ctx.core.reconcile();
+        ctx.setTaskStatus("t1", "todo");
+        reentry = await ctx.core.reconcile();
+      });
+
+      it("does not treat the re-entry as a first entry", () => {
+        expect(reentry.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+  });
+});
+
+describe("quickAdd", () => {
+  describe("with selectable todo triggers", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan it", mentions: [] } }),
+              makeTrigger({ id: "s2", name: "Build", prompt: { text: "Build it", mentions: [] } }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when creating a task with selected triggers", () => {
+      let result: QuickAddResult;
+
+      beforeEach(async () => {
+        result = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Fix the checkout bug\nMore detail here",
+          status: "todo",
+          triggerIds: ["s2"],
+        });
+      });
+
+      it("creates the task using the prompt's first line as title", () => {
+        expect(ctx.createInputs).toEqual([
+          {
+            projectId: "tp_1",
+            title: "Fix the checkout bug",
+            description: "Fix the checkout bug\nMore detail here",
+            status: "todo",
+          },
+        ]);
+      });
+
+      it("starts only the checked triggers", () => {
+        expect(result.runs.map((run) => [run.triggerId, run.state, run.threadId])).toEqual([
+          ["s2", "started", "thr_1"],
+        ]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+
+      it("uses the trigger name in the thread title", () => {
+        expect(ctx.spawnCalls[0]).toMatchObject({ title: "TFT-1 · Build" });
+      });
+
+      it("attaches the spawned thread to the task", () => {
+        expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
+      });
+
+      describe("on the next reconcile", () => {
+        let after: ReconcileResult;
+
+        beforeEach(async () => {
+          after = await ctx.core.reconcile();
+        });
+
+        it("does not double-spawn", () => {
+          expect(after).toMatchObject({ transitions: 0, runs: [] });
+          expect(ctx.spawnCalls).toHaveLength(1);
+        });
+      });
+    });
+  });
+
+  describe("task types", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      await ctx.core.reconcile();
+    });
+
+    describe("when creating a task with a chosen type", () => {
+      let created: QuickAddResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Fix the crash",
+          status: "todo",
+          taskType: "bug",
+          triggerIds: [],
+        });
+      });
+
+      it("stores the chosen task type", () => {
+        expect(created.task).toMatchObject({ key: "TFT-1", status: "todo", taskType: "bug" });
+      });
+
+      describe("when loading the board", () => {
+        let board: BoardResult;
+
+        beforeEach(async () => {
+          ctx.pushTask(
+            makeTask({
+              id: "t_direct",
+              number: 2,
+              key: "TFT-2",
+              title: "Direct task",
+              status: "backlog",
+              position: 2,
+            }),
+          );
+          board = await ctx.core.getBoard({ projectId: "tp_1" });
+        });
+
+        it("presents the chosen task type", () => {
+          expect(board.tasks.find((task) => task.id === created.task.id)).toMatchObject({
+            taskType: "bug",
+          });
+        });
+
+        it("defaults other tasks to the task type", () => {
+          expect(board.tasks.find((task) => task.id === "t_direct")).toMatchObject({
+            taskType: "task",
+          });
+        });
+      });
+    });
+  });
+
+  describe("task type trigger filtering", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "task-plan",
+                name: "Plan",
+                taskType: "task",
+                prompt: { text: "Plan", mentions: [] },
+              }),
+              makeTrigger({
+                id: "bug-fix",
+                name: "Fix bug",
+                taskType: "bug",
+                prompt: { text: "Fix bug", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when selecting a trigger for another task type", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.quickAdd({
+            projectId: "tp_1",
+            prompt: "Crash",
+            status: "todo",
+            taskType: "bug",
+            triggerIds: ["task-plan"],
+          }),
+        );
+      });
+
+      it("rejects the selection", () => {
+        expect(error?.message).toContain("no longer configured");
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+    });
+
+    describe("when selecting a matching trigger", () => {
+      let created: QuickAddResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Crash",
+          status: "todo",
+          taskType: "bug",
+          triggerIds: ["bug-fix"],
+        });
+      });
+
+      it("stores the bug task type", () => {
+        expect(created.task.taskType).toBe("bug");
+      });
+
+      it("starts the bug trigger", () => {
+        expect(created.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+  });
+
+  describe("first entry into the initial status", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo"],
+          triggers: {
+            todo: [makeTrigger({ id: "once", name: "Once", firstEntryOnly: true })],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when creating the task in the status", () => {
+      let created: QuickAddResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Do work",
+          status: "todo",
+          triggerIds: ["once"],
+        });
+      });
+
+      it("counts the quick-add as the first entry", () => {
+        expect(created.runs.map((run) => run.triggerId)).toEqual(["once"]);
+      });
+
+      describe("after moving out and back into the status", () => {
+        let back: MoveTaskResult;
+
+        beforeEach(async () => {
+          await ctx.core.moveTask({ taskId: created.task.id, status: "backlog" });
+          back = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
+        });
+
+        it("does not re-run the first-entry-only trigger", () => {
+          expect(back.runs).toEqual([]);
+          expect(ctx.spawnCalls).toHaveLength(1);
+        });
+      });
+    });
+  });
+
+  describe("validation", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo"],
+          triggers: {
+            todo: [makeTrigger({ id: "s1" })],
+            canceled: [makeTrigger({ id: "s_canceled" })],
+          },
+        }),
+        projects: [
+          makeProject(),
+          makeProject({
+            id: "tp_2",
+            name: "Unlinked",
+            prefix: "UNL",
+            linkedBbProjectId: null,
+          }),
+        ],
+      });
+    });
+
+    describe("with a disabled status", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.quickAdd({
+            projectId: "tp_1",
+            prompt: "Do work",
+            status: "canceled",
+            triggerIds: [],
+          }),
+        );
+      });
+
+      it("rejects the disabled status", () => {
+        expect(error?.message).toContain("not enabled");
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+    });
+
+    describe("with an unknown trigger", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.quickAdd({
+            projectId: "tp_1",
+            prompt: "Do work",
+            status: "todo",
+            triggerIds: ["missing"],
+          }),
+        );
+      });
+
+      it("rejects the unknown trigger", () => {
+        expect(error?.message).toContain("no longer configured");
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+    });
+
+    describe("with a trigger on an unlinked project", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.quickAdd({
+            projectId: "tp_2",
+            prompt: "Do work",
+            status: "todo",
+            triggerIds: ["s1"],
+          }),
+        );
+      });
+
+      it("rejects the unlinked trigger", () => {
+        expect(error?.message).toContain("Link this Tasks project to a BB project");
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+    });
+  });
+
+  describe("unlinked project without triggers", () => {
+    let ctx: CoreTestContext;
+    let result: QuickAddResult;
+
+    beforeEach(async () => {
+      const unlinked = makeProject({
+        id: "tp_2",
+        name: "Unlinked",
+        prefix: "UNL",
+        linkedBbProjectId: null,
+      });
+      ctx = await setup({ projects: [unlinked] });
+      result = await ctx.core.quickAdd({
+        projectId: "tp_2",
+        prompt: "Write docs",
+        status: "backlog",
+        triggerIds: [],
+      });
+    });
+
+    it("still creates the task", () => {
+      expect(result.task).toMatchObject({ key: "UNL-1", status: "backlog" });
+    });
+
+    it("starts no runs or threads", () => {
+      expect(result.runs).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+  });
+
+  describe("spawn failures", () => {
+    let ctx: CoreTestContext;
+    let result: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } }),
+              makeTrigger({ id: "s2", name: "Broken", prompt: { text: "Broken", mentions: [] } }),
+            ],
+          },
+        }),
+      });
+      ctx.control.failSpawn = (args) =>
+        String((args as { title?: string }).title).includes("Broken")
+          ? new Error("provider unavailable")
+          : null;
+      result = await ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "todo",
+        triggerIds: ["s1", "s2"],
+      });
+    });
+
+    it("records successful and failed runs per trigger", () => {
+      expect(
+        result.runs.map((run) => [run.triggerName, run.state, run.threadId, run.error]),
+      ).toEqual([
+        ["Good", "started", "thr_1", null],
+        ["Broken", "failed", null, "provider unavailable"],
+      ]);
+    });
+
+    it("attaches only the successfully started thread", () => {
+      expect(ctx.attachCalls).toEqual([{ taskId: result.task.id, threadId: "thr_1" }]);
+    });
+  });
+
+  describe("attach failures", () => {
+    let ctx: CoreTestContext;
+    let attached: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [makeTrigger({ id: "s1", name: "Good", prompt: { text: "Good", mentions: [] } })],
+          },
+        }),
+      });
+      ctx.control.failAttach = true;
+      attached = await ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+    });
+
+    it("treats the run as started", () => {
+      expect(attached.runs).toMatchObject([
+        { state: "started", threadId: "thr_1", error: null },
+      ]);
+    });
+
+    it("logs a warning", () => {
+      expect(
+        ctx.host.harness.inspection.logEntries.some(
+          (entry) => entry.level === "warn" && entry.message.includes("could not attach"),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe("serialization with reconcile", () => {
+    let ctx: CoreTestContext;
+    let result: QuickAddResult;
+    let reconciled: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+      [result, reconciled] = await Promise.all([
+        ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Do work",
+          status: "todo",
+          triggerIds: ["s1"],
+        }),
+        ctx.core.reconcile(),
+      ]);
+    });
+
+    it("starts the quick-add run once", () => {
+      expect(result.runs).toHaveLength(1);
+    });
+
+    it("returns no reconcile runs", () => {
+      expect(reconciled.runs).toEqual([]);
+    });
+
+    it("spawns one thread", () => {
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+  });
+});
+
+describe("moveTask", () => {
+  describe("with linked and unlinked projects", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      const unlinked = makeProject({
+        id: "tp_2",
+        name: "Unlinked",
+        prefix: "UNL",
+        linkedBbProjectId: null,
+      });
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo", "in_progress", "done"],
+          triggers: {
+            in_progress: [makeTrigger({ id: "s_ip" })],
+            canceled: [makeTrigger({ id: "s_canceled" })],
+          },
+        }),
+        projects: [makeProject(), unlinked],
+        tasks: [
+          makeTask({ id: "t1", status: "todo" }),
+          makeTask({ id: "t2", projectId: "tp_2", key: "UNL-1", status: "todo" }),
+        ],
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when moving a linked task to an enabled status", () => {
+      let moved: MoveTaskResult;
+
+      beforeEach(async () => {
+        moved = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+      });
+
+      it("updates the task through Tasks", () => {
+        expect(ctx.updateInputs).toEqual([
+          { taskId: "t1", status: "in_progress", authorName: "Thin Factory" },
+        ]);
+        expect(moved.task).toMatchObject({ id: "t1", status: "in_progress" });
+      });
+
+      it("starts the status trigger", () => {
+        expect(moved.runs.map((run) => [run.triggerId, run.state])).toEqual([
+          ["s_ip", "started"],
+        ]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when moving the task to the same status", () => {
+      let same: MoveTaskResult;
+
+      beforeEach(async () => {
+        await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+        same = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+      });
+
+      it("does not start triggers again", () => {
+        expect(same.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+
+      it("does not update the task again", () => {
+        expect(ctx.updateInputs).toHaveLength(1);
+      });
+    });
+
+    describe("when moving the task to a disabled status", () => {
+      let disabled: MoveTaskResult;
+
+      beforeEach(async () => {
+        await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+        disabled = await ctx.core.moveTask({ taskId: "t1", status: "canceled" });
+      });
+
+      it("updates the task status", () => {
+        expect(disabled.task.status).toBe("canceled");
+        expect(ctx.updateInputs).toHaveLength(2);
+      });
+
+      it("does not start triggers", () => {
+        expect(disabled.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when moving an unlinked task", () => {
+      let unlinkedMove: MoveTaskResult;
+
+      beforeEach(async () => {
+        await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+        unlinkedMove = await ctx.core.moveTask({ taskId: "t2", status: "in_progress" });
+      });
+
+      it("updates the unlinked task without starting triggers", () => {
+        expect(unlinkedMove.task.status).toBe("in_progress");
+        expect(unlinkedMove.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+  });
+
+  describe("task type filtering", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "task-plan",
+                name: "Plan",
+                taskType: "task",
+                prompt: { text: "Plan", mentions: [] },
+              }),
+              makeTrigger({
+                id: "bug-fix",
+                name: "Fix bug",
+                taskType: "bug",
+                prompt: { text: "Fix bug", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when moving a bug task", () => {
+      let created: QuickAddResult;
+      let moved: MoveTaskResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "tp_1",
+          prompt: "Crash",
+          status: "backlog",
+          taskType: "bug",
+          triggerIds: [],
+        });
+        moved = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
+      });
+
+      it("preserves the stored task type on the moved task", () => {
+        expect(moved.task).toMatchObject({
+          id: created.task.id,
+          taskType: "bug",
+          status: "todo",
+        });
+      });
+
+      it("starts only the bug trigger", () => {
+        expect(moved.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
+      });
+    });
+
+    describe("when moving a task with the default type", () => {
+      let moved: MoveTaskResult;
+
+      beforeEach(async () => {
+        ctx.pushTask(
+          makeTask({
+            id: "t_direct",
+            number: 2,
+            key: "TFT-2",
+            title: "Direct task",
+            status: "backlog",
+            position: 2,
+          }),
+        );
+        await ctx.core.reconcile();
+        moved = await ctx.core.moveTask({ taskId: "t_direct", status: "todo" });
+      });
+
+      it("uses the task type", () => {
+        expect(moved.task.taskType).toBe("task");
+      });
+
+      it("starts only the task trigger", () => {
+        expect(moved.runs.map((run) => run.triggerId)).toEqual(["task-plan"]);
+      });
+    });
+  });
+
+  describe("unknown tasks", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup();
+    });
+
+    it("rejects an unknown task", async () => {
+      await expect(ctx.core.moveTask({ taskId: "missing", status: "done" })).rejects.toThrow(
+        "Task not found",
+      );
+    });
+  });
+
+  describe("first-entry-only triggers", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo", "in_progress"],
+          triggers: {
+            in_progress: [
+              makeTrigger({
+                id: "once",
+                name: "Once",
+                prompt: { text: "Once", mentions: [] },
+                firstEntryOnly: true,
+              }),
+              makeTrigger({
+                id: "always",
+                name: "Always",
+                prompt: { text: "Always", mentions: [] },
+                firstEntryOnly: false,
+              }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("on the first move into the status", () => {
+      let first: MoveTaskResult;
+
+      beforeEach(async () => {
+        first = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+      });
+
+      it("starts both first-entry-only and repeatable triggers", () => {
+        expect(first.runs.map((run) => run.triggerId)).toEqual(["once", "always"]);
+      });
+    });
+
+    describe("on a later move into the status", () => {
+      let second: MoveTaskResult;
+
+      beforeEach(async () => {
+        await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+        await ctx.core.moveTask({ taskId: "t1", status: "todo" });
+        second = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+      });
+
+      it("starts only repeatable triggers", () => {
+        expect(second.runs.map((run) => run.triggerId)).toEqual(["always"]);
+      });
+
+      it("has started three threads across both entries", () => {
+        expect(ctx.spawnCalls).toHaveLength(3);
+      });
+    });
+  });
+});
+
+describe("config", () => {
+  describe("defaults", () => {
+    let ctx: CoreTestContext;
+    let initial: ThinFactoryConfig;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      initial = await ctx.core.getConfig();
+    });
+
+    it("enables all statuses by default", () => {
+      expect(initial.enabledStatuses).toEqual([...TASK_STATUSES]);
+    });
+
+    it("starts with no todo triggers", () => {
+      expect(initial.triggers.todo).toEqual([]);
+    });
+
+    it("uses safe default thread defaults", () => {
+      expect(initial.defaults).toMatchObject({
+        providerId: "",
+        model: "",
+        permissionMode: "auto",
+      });
+    });
+  });
+
+  describe("saving config", () => {
+    let ctx: CoreTestContext;
+    const config = makeConfig({
+      enabledStatuses: ["todo", "done"],
+      triggers: { todo: [makeTrigger({ id: "s1" })] },
+    });
+
+    beforeEach(async () => {
+      ctx = await setup();
+      await ctx.core.saveConfig(config);
+    });
+
+    it("persists the validated config across reloads", async () => {
+      const reloaded = createCore(ctx.host.bb);
+      expect(await reloaded.getConfig()).toEqual(config);
+    });
+
+    it("emits a config-changed realtime signal", () => {
+      expect(
+        ctx.host.harness.inspection.realtimeSignals.some(
+          (signal) => signal.channel === "config-changed",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  describe("loading configs stored before newer trigger attributes", () => {
+    describe("without firstEntryOnly", () => {
+      let ctx: CoreTestContext;
+      let loaded: ThinFactoryConfig;
+
+      beforeEach(async () => {
+        ctx = await setup();
+        const legacy = JSON.parse(
+          JSON.stringify(
+            makeConfig({
+              triggers: {
+                todo: [makeTrigger({ id: "s1" })],
+              },
+            }),
+          ),
+        ) as { triggers: { todo: Array<{ firstEntryOnly?: boolean }> } };
+        delete legacy.triggers.todo[0]!.firstEntryOnly;
+        await ctx.host.bb.storage.kv.set("config", legacy);
+        loaded = await ctx.core.getConfig();
+      });
+
+      it("defaults first-entry-only to true", () => {
+        expect(loaded.triggers.todo[0]).toMatchObject({ id: "s1", firstEntryOnly: true });
+      });
+    });
+
+    describe("without taskType", () => {
+      let ctx: CoreTestContext;
+      let loaded: ThinFactoryConfig;
+
+      beforeEach(async () => {
+        ctx = await setup();
+        const legacy = JSON.parse(
+          JSON.stringify(
+            makeConfig({
+              triggers: {
+                todo: [makeTrigger({ id: "s1" })],
+              },
+            }),
+          ),
+        ) as { triggers: { todo: Array<{ taskType?: string }> } };
+        delete legacy.triggers.todo[0]!.taskType;
+        await ctx.host.bb.storage.kv.set("config", legacy);
+        loaded = await ctx.core.getConfig();
+      });
+
+      it("defaults the trigger task type to task", () => {
+        expect(loaded.triggers.todo[0]).toMatchObject({ id: "s1", taskType: "task" });
+      });
+    });
+  });
+
+  describe("validation", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup();
+    });
+
+    describe("with no enabled statuses", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(ctx.core.saveConfig(makeConfig({ enabledStatuses: [] })));
+      });
+
+      it("rejects the config", () => {
+        expect(error?.message).toMatch(/Enable at least one status/);
+      });
+    });
+
+    describe("with a duplicate enabled status", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.saveConfig(
+            makeConfig({
+              enabledStatuses: ["todo", "todo"],
+            }),
+          ),
+        );
+      });
+
+      it("rejects the duplicate status", () => {
+        expect(error?.message).toMatch(/only be enabled once/);
+      });
+    });
+
+    describe("with an empty trigger prompt", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.saveConfig(
+            makeConfig({
+              triggers: {
+                backlog: [
+                  makeTrigger({
+                    id: "s1",
+                    prompt: { text: "   ", mentions: [] },
+                  }),
+                ],
+              },
+            }),
+          ),
+        );
+      });
+
+      it("rejects the empty prompt", () => {
+        expect(error?.message).toMatch(/Trigger prompt cannot be empty/);
+      });
+    });
+
+    describe("with a mismatched skill mention", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.saveConfig(
+            makeConfig({
+              triggers: {
+                backlog: [
+                  makeTrigger({
+                    id: "s1",
+                    prompt: {
+                      text: "do /plan-the-work",
+                      mentions: [
+                        {
+                          start: 0,
+                          end: "/plan-the-work".length,
+                          resource: {
+                            kind: "command",
+                            source: "skill",
+                            trigger: "/",
+                            name: "plan-the-work",
+                            origin: "project",
+                            label: "plan-the-work",
+                            argumentHint: null,
+                          },
+                        },
+                      ],
+                    },
+                  }),
+                ],
+              },
+            }),
+          ),
+        );
+      });
+
+      it("rejects the mention range", () => {
+        expect(error?.message).toMatch(/must match/);
+      });
+    });
+
+    describe("with enabled triggers and no default model", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.saveConfig(
+            makeConfig({
+              defaults: { providerId: "", model: "" },
+              triggers: { backlog: [makeTrigger({ id: "s1" })] },
+            }),
+          ),
+        );
+      });
+
+      it("rejects the missing defaults", () => {
+        expect(error?.message).toMatch(/Choose a default provider and model/);
+      });
+    });
+
+    describe("with an empty trigger prompt on a hidden status", () => {
+      let saved: ThinFactoryConfig;
+
+      beforeEach(async () => {
+        saved = await ctx.core.saveConfig(
+          makeConfig({
+            enabledStatuses: ["todo"],
+            defaults: { providerId: "", model: "" },
+            triggers: {
+              done: [
+                makeTrigger({
+                  id: "hidden",
+                  prompt: { text: "", mentions: [] },
+                }),
+              ],
+            },
+          }),
+        );
+      });
+
+      it("allows saving the hidden trigger", () => {
+        expect(saved).toMatchObject({ enabledStatuses: ["todo"] });
+      });
+    });
+  });
+});
+
+describe("watcher", () => {
+  let ctx: CoreTestContext;
+  let controller: AbortController;
+  let done: Promise<void>;
+
+  beforeEach(async () => {
+    ctx = await setup({
+      tasks: [makeTask({ id: "t1", status: "todo" })],
+    });
+    controller = new AbortController();
+    done = ctx.core.startWatcher(controller.signal);
+    await ctx.core.getBoard({ projectId: null });
+  });
+
+  it("runs an initial reconcile on startup", () => {
+    expect(ctx.rpcCalls.filter((call) => call.method === "listAllTasks")).toHaveLength(2);
+  });
+
+  it("does not spawn threads during the initial baseline", () => {
+    expect(ctx.spawnCalls).toHaveLength(0);
+  });
+
+  describe("when aborted", () => {
+    beforeEach(() => {
+      controller.abort();
+    });
+
+    it("stops cleanly", async () => {
+      await expect(done).resolves.toBeUndefined();
+    });
+  });
+});
+
+describe("getBoard", () => {
+  describe("project selection and task runs", () => {
+    let ctx: CoreTestContext;
+    let added: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [makeTrigger({ id: "s1", name: "Plan", prompt: { text: "Plan", mentions: [] } })],
+          },
+        }),
+        projects: [
+          makeProject({ id: "tp_0", name: "Unlinked", prefix: "UNL", linkedBbProjectId: null }),
+          makeProject({ id: "tp_2", name: "Other", prefix: "OTH", linkedBbProjectId: "proj_2" }),
+          makeProject({
+            id: "tp_1",
+            name: "Thin Tracker",
+            prefix: "TFT",
+            linkedBbProjectId: "proj_ctx",
+          }),
+        ],
+      });
+      await ctx.core.reconcile();
+      added = await ctx.core.quickAdd({
+        projectId: "tp_1",
+        prompt: "Do work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+    });
+
+    describe("with a preferred BB project", () => {
+      let preferred: BoardResult;
+
+      beforeEach(async () => {
+        preferred = await ctx.core.getBoard({
+          projectId: null,
+          preferredBbProjectId: "proj_ctx",
+        });
+      });
+
+      it("selects the matching linked project", () => {
+        expect(preferred.selectedProjectId).toBe("tp_1");
+      });
+
+      it("returns all projects", () => {
+        expect(preferred.projects).toHaveLength(3);
+      });
+
+      it("includes the task with its runs", () => {
+        expect(preferred.tasks).toHaveLength(1);
+        expect(preferred.tasks[0]).toMatchObject({
+          id: added.task.id,
+          key: "TFT-1",
+          status: "todo",
+          runs: [{ triggerId: "s1", state: "started", threadId: "thr_1" }],
+        });
+      });
+    });
+
+    describe("without a preferred BB project", () => {
+      let fallback: BoardResult;
+
+      beforeEach(async () => {
+        fallback = await ctx.core.getBoard({ projectId: null });
+      });
+
+      it("falls back to the first linked project", () => {
+        expect(fallback.selectedProjectId).toBe("tp_2");
+      });
+    });
+
+    describe("with an explicit project", () => {
+      let explicit: BoardResult;
+
+      beforeEach(async () => {
+        explicit = await ctx.core.getBoard({ projectId: "tp_0" });
+      });
+
+      it("selects the explicit project", () => {
+        expect(explicit.selectedProjectId).toBe("tp_0");
+      });
+
+      it("returns its tasks", () => {
+        expect(explicit.tasks).toEqual([]);
+      });
+    });
+
+    describe("with a missing project", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(ctx.core.getBoard({ projectId: "missing" }));
+      });
+
+      it("rejects the request", () => {
+        expect(error?.message).toContain("Tasks project not found");
+      });
+    });
+  });
+
+  describe("unavailable Tasks plugin", () => {
+    let ctx: CoreTestContext;
+    let error: Error | null;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      ctx.control.failListProjects = Object.assign(new Error("Plugin tasks is not running"), {
+        code: "plugin_not_running",
+      });
+      error = await captureError(ctx.core.getBoard({ projectId: null }));
+    });
+
+    it("translates the failure into a clear error", () => {
+      expect(error?.message).toBe(TASKS_UNAVAILABLE_MESSAGE);
+    });
+  });
+});
+
+describe("listSkills", () => {
+  describe("mapping skills from the linked project", () => {
+    let ctx: CoreTestContext;
+    let skillCall: unknown;
+    let result: { skills: SkillOption[] };
+
+    beforeEach(async () => {
+      ctx = await setup();
+      const rawSkills = [
+        { name: "zeta", description: null, scope: "provider-project" },
+        { name: "alpha", description: "A", scope: "bb-user" },
+        { name: "alpha", description: "duplicate", scope: "bb-user" },
+        { name: "beta", description: "B", scope: "shared-user" },
+        { name: "gamma", description: "G", scope: "plugin" },
+        { name: "shared", description: null, scope: "shared-project" },
+      ];
+      ctx.host.harness.sdk.stub("skills.list", async (args) => {
+        skillCall = args;
+        return { skills: rawSkills };
+      });
+      result = await ctx.core.listSkills();
+    });
+
+    it("requests skills for the linked project", () => {
+      expect(skillCall).toEqual({ projectId: "proj_1", environmentId: null });
+    });
+
+    it("maps skill scopes to origins", () => {
+      expect(result.skills).toEqual<SkillOption[]>([
+        { name: "alpha", description: "A", origin: "user" },
+        { name: "beta", description: "B", origin: "user" },
+        { name: "gamma", description: "G", origin: "user" },
+        { name: "shared", description: null, origin: "project" },
+        { name: "zeta", description: null, origin: "project" },
+      ]);
+    });
+
+    it("deduplicates skills by name", () => {
+      expect(result.skills.filter((skill) => skill.name === "alpha")).toHaveLength(1);
+    });
+
+    it("sorts skills by name", () => {
+      expect(result.skills.map((skill) => skill.name)).toEqual([
+        "alpha",
+        "beta",
+        "gamma",
+        "shared",
+        "zeta",
+      ]);
+    });
+  });
+
+  describe("fallback to the personal BB project", () => {
+    let ctx: CoreTestContext;
+    let skillCall: unknown;
+    let result: { skills: SkillOption[] };
+
+    beforeEach(async () => {
+      ctx = await setup({ projects: [makeProject({ linkedBbProjectId: null })] });
+      ctx.host.harness.sdk.stub("projects.list", async () => [
+        { id: "proj_other", kind: "standard" },
+        { id: "proj_personal", kind: "personal" },
+      ]);
+      ctx.host.harness.sdk.stub("skills.list", async (args) => {
+        skillCall = args;
+        return { skills: [] };
+      });
+      result = await ctx.core.listSkills();
+    });
+
+    it("uses the personal BB project", () => {
+      expect(skillCall).toEqual({ projectId: "proj_personal", environmentId: null });
+    });
+
+    it("returns the skills response", () => {
+      expect(result).toEqual({ skills: [] });
+    });
+  });
+});

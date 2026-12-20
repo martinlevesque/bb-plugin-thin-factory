@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { BoardRun, ThinFactoryConfig, Trigger } from "./shared";
-import { clipText, errorMessage, triggerDisplayName } from "./shared";
+import type { BoardRun, ThinFactoryConfig, Trigger } from "../shared/model";
+import { triggerDisplayName } from "../shared/prompt";
+import { clipText, errorMessage } from "../shared/util";
 import type { TaskStore } from "./store";
 import type { TasksClient, TasksTask } from "./tasks";
 

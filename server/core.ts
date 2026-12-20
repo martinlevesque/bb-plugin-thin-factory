@@ -5,9 +5,7 @@ import { spawnTrigger } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
   defaultConfig,
-  errorMessage,
   isDefaultsReady,
-  taskTitleFromPrompt,
   type BoardData,
   type BoardProject,
   type BoardRun,
@@ -19,7 +17,9 @@ import {
   type TaskType,
   type ThinFactoryConfig,
   type Trigger,
-} from "./shared";
+} from "../shared/model";
+import { taskTitleFromPrompt } from "../shared/prompt";
+import { errorMessage } from "../shared/util";
 import { openStore } from "./store";
 import { createTasksClient, type TasksTask } from "./tasks";
 

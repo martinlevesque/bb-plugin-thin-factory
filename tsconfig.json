@@ -9,5 +9,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "include": ["server.ts", "app.tsx", "test", "vitest.config.ts"]
+  "include": ["server.ts", "app.tsx", "app", "server", "shared", "test", "vitest.config.ts"]
 }

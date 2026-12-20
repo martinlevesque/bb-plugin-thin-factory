@@ -1,5 +1,7 @@
 import {
   TASK_STATUSES,
+  type BoardRun,
+  type BoardTask,
   type PromptDraft,
   type PromptMention,
   type SkillOption,
@@ -7,8 +9,8 @@ import {
   type ThinFactoryConfig,
   type ThreadDefaults,
   type Trigger,
-} from "../shared";
-import type { TasksProject, TasksTask } from "../tasks";
+} from "../shared/model";
+import type { TasksProject, TasksTask } from "../server/tasks";
 
 export function makeProject(overrides: Partial<TasksProject> = {}): TasksProject {
   return {
@@ -40,6 +42,38 @@ export function makeTask(overrides: Partial<TasksTask> = {}): TasksTask {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
     labelIds: [],
+    ...overrides,
+  };
+}
+
+export function makeBoardRun(overrides: Partial<BoardRun> = {}): BoardRun {
+  return {
+    id: "run_1",
+    taskId: "task_1",
+    taskKey: "TFT-1",
+    taskTitle: "Fix login",
+    taskStatus: "todo",
+    triggerId: "s1",
+    triggerName: "Plan it",
+    threadId: "thr_1",
+    state: "started",
+    error: null,
+    createdAt: 1,
+    ...overrides,
+  };
+}
+
+export function makeBoardTask(overrides: Partial<BoardTask> = {}): BoardTask {
+  return {
+    id: "task_1",
+    projectId: "tp_1",
+    key: "TFT-1",
+    title: "Fix login",
+    status: "todo",
+    taskType: "task",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    runs: [],
     ...overrides,
   };
 }

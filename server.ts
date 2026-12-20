@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { rpcContract } from "./contract";
-import { createCore } from "./core";
+import { rpcContract } from "./server/contract";
+import { createCore } from "./server/core";
 
 export default async function plugin(bb: BbPluginApi) {
   const core = createCore(bb);
