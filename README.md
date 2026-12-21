@@ -1,3 +1,92 @@
-# bb-plugin-thin-factory
+# Thin Factory
 
-A minimalist, productive software factory plugin for BB.
+Turn tasks into agent runs with status-based triggers, reusable prompts, and a Kanban board that keeps every worker thread in view.
+
+Thin Factory connects the official **Tasks** plugin to BB's agent workflows. Write a task once, choose what should happen at each status, and let Thin Factory start the right threads with the task context already attached.
+
+![Thin Factory board with quick-add and tasks grouped by status](./screenshots/board.jpg)
+
+## What you get
+
+- **A Kanban board for agent work.** Drag tasks between enabled statuses, rename them inline, and open the full record in Tasks.
+- **Quick-add that keeps work connected.** Describe a task, choose its initial status and type, and create it without leaving the board. Thin Factory uses the Tasks tracker linked to the selected BB project, or creates and links one for you.
+- **Status-based agent triggers.** Add one or more triggers to Backlog, To do, In progress, In review, Done, or Canceled. Match triggers to Documentation, Task, Bug, PR Review, Research, or Investigation work.
+- **Control over every run.** Use your default provider, model, reasoning level, service tier, and permission mode. Each trigger can start a Plan or Build thread in a managed worktree or the project checkout.
+- **Reusable prompt context.** Type `/` to insert a project or user skill and `@` to reference an existing thread. Thin Factory carries those mentions and the task details into the worker prompt.
+- **Worker status on the board.** Run chips show running, done, and failed threads. Open a started thread beside the board to inspect its work.
+- **A board that stays focused.** Choose which statuses appear and automatically hide Done or Canceled tasks after a number of days. Archived tasks remain in Tasks and can be restored from **Show archived**.
+
+## Requirements
+
+- **BB 0.52 or later**, with Plugin SDK 0.6.255 or later.
+- The official **Tasks** plugin. Thin Factory requires it for projects, task records, comments, and thread attachment:
+  ```sh
+  bb plugin install tasks
+  ```
+- A configured agent provider and model to start worker threads.
+- A BB project with a source on the machine where its workers will run.
+
+Thin Factory does not require a separate service or account. Worker threads use your configured provider and consume that provider's normal subscription or API usage.
+
+## Install
+
+From the BB marketplace:
+
+```sh
+bb plugin install thin-factory
+```
+
+Or install the first release directly from GitHub:
+
+```sh
+bb plugin install git:https://github.com/martinlevesque/bb-plugin-thin-factory.git@v0.1.0
+```
+
+For a local checkout:
+
+```sh
+npm ci
+bb plugin install . --yes
+```
+
+## Quick start
+
+1. Install and enable **Tasks** and **Thin Factory**.
+2. Open **Settings → Extensions → Thin Factory**.
+3. Choose the default provider and model, reasoning level, and permission mode for worker threads.
+4. Add a trigger to a status. Give it a task type, environment, thread mode, and prompt. Add more triggers when the same transition should start multiple workers.
+5. Open **Thin Factory** from the navigation rail.
+6. Select a BB project, describe the work, and choose its initial status and task type. Matching triggers are selected automatically when the defaults are ready; uncheck any you do not want to start immediately.
+7. Select **Create task**, then drag the card as the work progresses.
+
+A BB project must have exactly one linked Tasks tracker for automatic runs. Quick-add creates that link when none exists; if multiple trackers are linked, unlink all but one in Tasks.
+
+## How triggers work
+
+Thin Factory watches Tasks for status transitions. When a task enters an enabled status, every trigger matching its task type starts a thread with the trigger prompt, task key, title, description, and instructions for reporting progress through `bb tasks`.
+
+![Thin Factory settings with thread defaults and an In progress trigger](./screenshots/settings.jpg)
+
+Enable **Only create a thread on first entry into this status** to prevent a trigger from running again when a task leaves and later returns to that status. On Thin Factory's first run, existing tasks are seeded without starting their historical triggers. Subsequent status transitions are eligible, including transitions first observed after a restart.
+
+Disabling a status hides its column and stops its triggers without deleting their configuration. Auto-archive only hides old Done or Canceled tasks from Thin Factory's active board—it does not delete or close the underlying Tasks records.
+
+## Develop
+
+```sh
+npm ci
+npm run typecheck
+npm test
+npm run build
+bb plugin reload thin-factory
+```
+
+Before a marketplace release, also run:
+
+```sh
+bb plugin publish --check
+```
+
+## License
+
+MIT © 2026 Martin Levesque. See [LICENSE](./LICENSE).

@@ -1,0 +1,24 @@
+Thin Factory gives BB projects a Kanban board where status changes start agent threads. Write a prompt, choose its type and status, and select triggers.
+
+## What you get
+
+- Quick-add creates official Tasks records and links a tracker to the selected BB project when needed.
+- Drag-and-drop columns, inline rename, direct Tasks links, and live worker indicators keep work and runs together.
+- Triggers match Documentation, Task, Bug, PR Review, Research, or Investigation work. Multiple triggers can start different workers for one transition.
+- Each trigger uses your provider, model, reasoning, service-tier, and permission defaults, with Plan or Build mode and a worktree or project-checkout environment.
+- Type `/` for skills and `@` for thread references. Mentions and task context carry into the worker prompt.
+- Configurable statuses and reversible auto-archive focus the active board without deleting Tasks records.
+
+## How it works
+
+Add triggers to any enabled status in Settings. When a task enters that status, each matching trigger starts a thread with its prompt plus the task key, title, description, and instructions for reporting progress through `bb tasks`. A first-entry option prevents repeat runs when a task returns to a status.
+
+Run chips show worker state and open started threads beside the board. Auto-archive hides old Done or Canceled tasks from Thin Factory only; restore them from the archived view.
+
+## Requirements
+
+- BB 0.52 or later and Plugin SDK 0.6.255 or later.
+- The official Tasks plugin, installed with `bb plugin install tasks`.
+- A configured agent provider and model, plus a BB project source where workers can run.
+
+Worker threads use your provider account and its normal subscription or API limits. Thin Factory requires no separate service or account.
