@@ -107,11 +107,37 @@ export function reconcilePromptMentions(
   return result.sort((a, b) => a.start - b.start);
 }
 
-export function addSkillMention(draft: PromptDraft, skill: SkillOption): PromptDraft {
+export interface SkillQuery {
+  start: number;
+  end: number;
+  query: string;
+}
+
+export function findSkillQuery(text: string, caret: number): SkillQuery | null {
+  if (!Number.isInteger(caret) || caret < 0 || caret > text.length) return null;
+  const match = /(?:^|[^A-Za-z0-9_/\\])(\/[A-Za-z0-9_-]*)$/.exec(text.slice(0, caret));
+  const token = match?.[1];
+  if (token === undefined) return null;
+  let end = caret;
+  while (end < text.length && /[A-Za-z0-9_-]/.test(text[end]!)) end += 1;
+  return { start: caret - token.length, end, query: token.slice(1) };
+}
+
+export function addSkillMention(
+  draft: PromptDraft,
+  skill: SkillOption,
+  range?: Pick<PromptMention, "start" | "end">,
+): PromptDraft {
   const token = `/${skill.name}`;
-  const needsSpace = draft.text.length > 0 && !/\s$/.test(draft.text);
-  const start = draft.text.length + (needsSpace ? 1 : 0);
-  const text = `${draft.text}${needsSpace ? " " : ""}${token} `;
+  const replaceStart = range?.start ?? draft.text.length;
+  const replaceEnd = range?.end ?? replaceStart;
+  const before = draft.text.slice(0, replaceStart);
+  const after = draft.text.slice(replaceEnd);
+  const needsLeadingSpace = range === undefined && before.length > 0 && !/\s$/.test(before);
+  const leadingSpace = needsLeadingSpace ? " " : "";
+  const trailingSpace = /^\s/.test(after) ? "" : " ";
+  const start = replaceStart + leadingSpace.length;
+  const text = `${before}${leadingSpace}${token}${trailingSpace}${after}`;
   const mention: PromptMention = {
     start,
     end: start + token.length,
@@ -125,7 +151,11 @@ export function addSkillMention(draft: PromptDraft, skill: SkillOption): PromptD
       argumentHint: null,
     },
   };
-  return { text, mentions: reconcilePromptMentions(text, [...draft.mentions, mention]) };
+  const existingMentions = reconcilePromptMentions(draft.text, draft.mentions).filter(
+    (entry) => entry.end <= replaceStart || entry.start >= replaceEnd,
+  );
+  const mentions = [...existingMentions, mention].sort((a, b) => a.start - b.start);
+  return { text, mentions: reconcilePromptMentions(text, mentions) };
 }
 
 export function removeSkillMention(draft: PromptDraft, mention: PromptMention): PromptDraft {

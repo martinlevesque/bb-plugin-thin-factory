@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   addSkillMention,
   buildThreadTitle,
+  findSkillQuery,
   promptPreview,
   reconcilePromptMentions,
   removeSkillMention,
@@ -85,6 +86,86 @@ describe("skill mentions", () => {
           "review",
         ]);
       });
+    });
+  });
+
+  describe("finding a skill query", () => {
+    it("returns the query and token range at the caret", () => {
+      const text = "Check /pla next";
+      const caret = text.indexOf("/pla") + "/pla".length;
+
+      expect(findSkillQuery(text, caret)).toEqual({ start: 6, end: 10, query: "pla" });
+    });
+
+    it("includes the token remainder in the replacement range", () => {
+      const text = "Check /plan next";
+      const caret = text.indexOf("/plan") + "/pl".length;
+
+      expect(findSkillQuery(text, caret)).toEqual({ start: 6, end: 11, query: "pl" });
+    });
+
+    it("ignores a slash within a word", () => {
+      expect(findSkillQuery("src/app", "src/app".length)).toBeNull();
+    });
+  });
+
+  describe("replacing a skill query", () => {
+    let result: ReturnType<typeof addSkillMention>;
+
+    beforeEach(() => {
+      const draft = { text: "Please /pla next", mentions: [] };
+      const caret = draft.text.indexOf("/pla") + "/pla".length;
+      const query = findSkillQuery(draft.text, caret)!;
+      result = addSkillMention(draft, makeSkill("plan-the-work", "project"), query);
+    });
+
+    it("replaces the query without adding duplicate whitespace", () => {
+      expect(result.text).toBe("Please /plan-the-work next");
+    });
+
+    it("anchors the mention to the inserted token", () => {
+      const mention = result.mentions[0]!;
+      expect(result.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+    });
+  });
+
+  describe("with same-named skills from different origins", () => {
+    let existing: ReturnType<typeof addSkillMention>;
+
+    beforeEach(() => {
+      existing = addSkillMention(
+        { text: "", mentions: [] },
+        makeSkill("review", "user"),
+      );
+    });
+
+    it("keeps origins aligned when inserting an earlier occurrence", () => {
+      const prefix = "Please /rev\n";
+      const draft = {
+        text: `${prefix}${existing.text}`,
+        mentions: existing.mentions.map((mention) => ({
+          ...mention,
+          start: mention.start + prefix.length,
+          end: mention.end + prefix.length,
+        })),
+      };
+      const query = findSkillQuery(draft.text, "Please /rev".length)!;
+
+      const result = addSkillMention(draft, makeSkill("review", "project"), query);
+
+      expect(result.mentions.map((mention) => mention.resource.origin)).toEqual([
+        "project",
+        "user",
+      ]);
+    });
+
+    it("uses the selected origin when replacing an existing mention", () => {
+      const query = findSkillQuery(existing.text, "/review".length)!;
+
+      const result = addSkillMention(existing, makeSkill("review", "project"), query);
+
+      expect(result.mentions).toHaveLength(1);
+      expect(result.mentions[0]!.resource.origin).toBe("project");
     });
   });
 

@@ -1406,56 +1406,121 @@ describe("Thin Factory settings", () => {
         await slot.findByText("Triggers");
         fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
         prompt = (await slot.findByLabelText("To do trigger 1 prompt")) as HTMLTextAreaElement;
-        fireEvent.change(prompt, { target: { value: "Check the issue" } });
-        fireEvent.change(slot.getByLabelText("Add skill to To do trigger 1"), {
-          target: { value: "project:plan-the-work" },
-        });
-        await slot.findByRole("button", { name: "Remove skill plan-the-work" });
       });
 
-      it("inserts the skill mention into the prompt", () => {
-        expect(prompt.value).toContain("/plan-the-work");
-      });
-
-      it("shows a remove control for the inserted skill", () => {
-        expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
-      });
-
-      describe("when surrounding text is edited", () => {
-        beforeEach(() => {
-          fireEvent.change(prompt, { target: { value: `Please ${prompt.value}` } });
+      describe("skill suggestions", () => {
+        it("removes the separate skill select", () => {
+          expect(slot.queryByLabelText("Add skill to To do trigger 1")).toBeNull();
         });
 
-        it("keeps the skill mention after editing the text", () => {
+        it("filters skills using the typed slash query", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /plan" } });
+
+          expect(await slot.findByRole("option", { name: /\/plan-the-work/ })).toBeTruthy();
+          expect(slot.queryByRole("option", { name: /\/review/ })).toBeNull();
+        });
+
+        it("selects the highlighted skill with the keyboard", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /" } });
+          await slot.findByRole("listbox", { name: "Skill suggestions" });
+
+          fireEvent.keyDown(prompt, { key: "ArrowDown" });
+          fireEvent.keyDown(prompt, { key: "Enter" });
+
+          await slot.findByRole("button", { name: "Remove skill review" });
+          expect(prompt.value).toBe("Check /review ");
+        });
+
+        it("dismisses suggestions with Escape", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /" } });
+          await slot.findByRole("listbox", { name: "Skill suggestions" });
+
+          fireEvent.keyDown(prompt, { key: "Escape" });
+
+          expect(slot.queryByRole("listbox", { name: "Skill suggestions" })).toBeNull();
+        });
+      });
+
+      describe("when a skill is selected", () => {
+        beforeEach(async () => {
+          fireEvent.change(prompt, { target: { value: "Check the issue /plan" } });
+          const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+        });
+
+        it("replaces the typed query with the skill mention", () => {
+          expect(prompt.value).toBe("Check the issue /plan-the-work ");
+        });
+
+        it("shows a remove control for the inserted skill", () => {
           expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
         });
 
-        describe("when saving", () => {
-          beforeEach(async () => {
-            fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
-            await waitFor(() => expect(saved).not.toBeNull());
+        describe("when surrounding text is edited", () => {
+          beforeEach(() => {
+            fireEvent.change(prompt, { target: { value: `Please ${prompt.value}` } });
           });
 
-          it("saves the shifted mention range", () => {
-            const trigger = saved!.triggers.todo[0]!;
-            expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
-            expect(trigger.prompt.mentions).toHaveLength(1);
-            const mention = trigger.prompt.mentions[0]!;
-            expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+          it("keeps the skill mention after editing the text", () => {
+            expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
           });
 
-          it("saves the mention resource metadata", () => {
-            const trigger = saved!.triggers.todo[0]!;
-            expect(trigger.prompt.mentions[0]!.resource).toEqual({
-              kind: "command",
-              source: "skill",
-              trigger: "/",
-              name: "plan-the-work",
-              origin: "project",
-              label: "plan-the-work",
-              argumentHint: null,
+          describe("when saving", () => {
+            beforeEach(async () => {
+              fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+              await waitFor(() => expect(saved).not.toBeNull());
+            });
+
+            it("saves the shifted mention range", () => {
+              const trigger = saved!.triggers.todo[0]!;
+              expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
+              expect(trigger.prompt.mentions).toHaveLength(1);
+              const mention = trigger.prompt.mentions[0]!;
+              expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+            });
+
+            it("saves the mention resource metadata", () => {
+              const trigger = saved!.triggers.todo[0]!;
+              expect(trigger.prompt.mentions[0]!.resource).toEqual({
+                kind: "command",
+                source: "skill",
+                trigger: "/",
+                name: "plan-the-work",
+                origin: "project",
+                label: "plan-the-work",
+                argumentHint: null,
+              });
             });
           });
+        });
+      });
+
+      describe("when selecting immediately before a newline", () => {
+        beforeEach(async () => {
+          const caret = "Check /plan".length;
+          fireEvent.change(prompt, {
+            target: { value: "Check /plan\nnext", selectionStart: caret, selectionEnd: caret },
+          });
+          const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          });
+        });
+
+        it("keeps suggestions closed", () => {
+          expect(slot.queryByRole("listbox", { name: "Skill suggestions" })).toBeNull();
+        });
+
+        it("restores the caret to the end of the mention", () => {
+          expect(prompt.selectionStart).toBe("Check /plan-the-work".length);
+          expect(prompt.selectionEnd).toBe("Check /plan-the-work".length);
+        });
+
+        it("preserves the following newline", () => {
+          expect(prompt.value).toBe("Check /plan-the-work\nnext");
         });
       });
     });

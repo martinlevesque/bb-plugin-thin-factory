@@ -1,5 +1,4 @@
 import { useMemo } from "react";
-import { experimental_VoiceInputTextarea as VoiceInputTextarea } from "@get-bb/plugin-sdk/app";
 import {
   TASK_TYPES,
   THREAD_MODES,
@@ -10,12 +9,7 @@ import {
   type Trigger,
   type TriggerEnvironment,
 } from "../shared/model";
-import {
-  addSkillMention,
-  reconcilePromptMentions,
-  removeSkillMention,
-} from "../shared/prompt";
-import { clipText } from "../shared/util";
+import { reconcilePromptMentions, removeSkillMention } from "../shared/prompt";
 import {
   TASK_TYPE_COLORS,
   TASK_TYPE_LABELS,
@@ -23,6 +17,7 @@ import {
   TRIGGER_ENVIRONMENT_LABELS,
 } from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
+import { SkillMentionTextarea } from "./components/skill-mention-textarea";
 import { TaskTypeGlyph } from "./components/task-type";
 
 export function TriggerEditor({
@@ -44,14 +39,6 @@ export function TriggerEditor({
     () => reconcilePromptMentions(trigger.prompt.text, trigger.prompt.mentions),
     [trigger.prompt],
   );
-  const skillValue = (skill: SkillOption) => `${skill.origin}:${skill.name}`;
-  const handleAddSkill = (value: string) => {
-    if (value === "") return;
-    const skill = skills?.find((entry) => skillValue(entry) === value);
-    if (skill === undefined) return;
-    onChange({ ...trigger, prompt: addSkillMention(trigger.prompt, skill) });
-  };
-
   return (
     <div className="space-y-1.5 rounded-md border border-border p-2">
       <div className="flex items-center gap-1.5">
@@ -133,13 +120,12 @@ export function TriggerEditor({
           Remove
         </button>
       </div>
-      <VoiceInputTextarea
+      <SkillMentionTextarea
         aria-label={`${statusLabel} trigger ${index + 1} prompt`}
-        placeholder="Describe what this trigger's thread should do. Add skills with the picker below."
-        value={trigger.prompt.text}
-        onValueChange={(text) =>
-          onChange({ ...trigger, prompt: { text, mentions: trigger.prompt.mentions } })
-        }
+        placeholder="Describe what this trigger's thread should do. Type / to add a skill."
+        skills={skills}
+        value={trigger.prompt}
+        onValueChange={(prompt) => onChange({ ...trigger, prompt })}
         className={TEXTAREA_CLASS}
       />
       {validMentions.length > 0 ? (
@@ -164,29 +150,6 @@ export function TriggerEditor({
           ))}
         </div>
       ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        <select
-          aria-label={`Add skill to ${statusLabel} trigger ${index + 1}`}
-          value=""
-          disabled={skills === null || skills.length === 0}
-          onChange={(event) => handleAddSkill(event.target.value)}
-          className={`${SELECT_CLASS} max-w-full text-xs`}
-        >
-          <option value="">
-            {skills === null
-              ? "Loading skills…"
-              : skills.length === 0
-                ? "No skills available"
-                : "Add skill…"}
-          </option>
-          {(skills ?? []).map((skill) => (
-            <option key={skillValue(skill)} value={skillValue(skill)}>
-              {skill.name} ({skill.origin}
-              {skill.description ? ` — ${clipText(skill.description, 48)}` : ""})
-            </option>
-          ))}
-        </select>
-      </div>
       <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
         <input
           type="checkbox"
