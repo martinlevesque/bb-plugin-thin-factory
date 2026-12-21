@@ -759,10 +759,32 @@ describe("Thin Factory page", () => {
         await slot.findByText("Fix checkout");
       });
 
-      describe("when moving the task to done", () => {
+      const taskCard = () =>
+        slot.getByText("Fix checkout").closest("article") as HTMLElement;
+
+      const dragTaskTo = (columnName: string) => {
+        const dataTransfer = {
+          effectAllowed: "",
+          dropEffect: "",
+          setData: () => {},
+        };
+        fireEvent.dragStart(taskCard(), { dataTransfer });
+        const column = slot.getByRole("region", { name: `${columnName} tasks` });
+        fireEvent.dragOver(column, { dataTransfer });
+        fireEvent.drop(column, { dataTransfer });
+      };
+
+      it("makes the task card draggable", () => {
+        expect(taskCard().draggable).toBe(true);
+      });
+
+      it("does not render a status select", () => {
+        expect(slot.queryByRole("combobox", { name: "Status for TFT-1" })).toBeNull();
+      });
+
+      describe("when dragging the task to done", () => {
         beforeEach(async () => {
-          const statusSelect = slot.getByRole("combobox", { name: "Status for TFT-1" });
-          fireEvent.change(statusSelect, { target: { value: "done" } });
+          dragTaskTo("Done");
           await waitFor(() => expect(moveCalls).toHaveLength(1));
         });
 
@@ -775,6 +797,16 @@ describe("Thin Factory page", () => {
             const doneColumn = slot.getByRole("region", { name: "Done tasks" });
             expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
           });
+        });
+      });
+
+      describe("when dropping the task on its current column", () => {
+        beforeEach(() => {
+          dragTaskTo("To do");
+        });
+
+        it("does not move the task", () => {
+          expect(moveCalls).toHaveLength(0);
         });
       });
     });

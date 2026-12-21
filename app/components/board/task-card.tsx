@@ -1,18 +1,14 @@
 import { UrlLink } from "@get-bb/plugin-sdk/app";
-import {
-  TASK_STATUSES,
-  type BoardTask,
-  type TaskStatus,
-} from "../../../shared/model";
-import { STATUS_LABELS } from "../../labels";
-import { SELECT_CLASS } from "../../styles";
+import type { BoardTask } from "../../../shared/model";
 import { RunChip } from "../run-chip";
 import { TaskTypeBadge } from "../task-type";
 
 interface TaskCardProps {
   task: BoardTask;
+  dragging: boolean;
   movingDisabled: boolean;
-  onMoveTask: (task: BoardTask, status: TaskStatus) => void;
+  onDragStart: (taskId: string) => void;
+  onDragEnd: () => void;
   onOpenThread: (threadId: string) => void;
 }
 
@@ -22,12 +18,29 @@ function taskInTasksHref(taskKey: string): string {
 
 export function TaskCard({
   task,
+  dragging,
   movingDisabled,
-  onMoveTask,
+  onDragStart,
+  onDragEnd,
   onOpenThread,
 }: TaskCardProps) {
   return (
-    <article className="space-y-1.5 rounded-md border border-border p-2">
+    <article
+      draggable={!movingDisabled}
+      onDragStart={(event) => {
+        if (movingDisabled) {
+          event.preventDefault();
+          return;
+        }
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", task.id);
+        onDragStart(task.id);
+      }}
+      onDragEnd={onDragEnd}
+      className={`space-y-1.5 rounded-md border border-border p-2 transition-opacity ${
+        movingDisabled ? "" : "cursor-grab active:cursor-grabbing"
+      } ${dragging ? "opacity-50" : ""}`}
+    >
       <div className="flex flex-wrap items-center gap-1.5">
         <UrlLink
           href={taskInTasksHref(task.key)}
@@ -69,22 +82,6 @@ export function TaskCard({
           ))}
         </div>
       ) : null}
-      <select
-        aria-label={`Status for ${task.key}`}
-        value={task.status}
-        disabled={movingDisabled}
-        onChange={(event) => {
-          const next = event.target.value as TaskStatus;
-          if (next !== task.status) onMoveTask(task, next);
-        }}
-        className={`${SELECT_CLASS} w-full text-xs`}
-      >
-        {TASK_STATUSES.map((option) => (
-          <option key={option} value={option}>
-            {STATUS_LABELS[option]}
-          </option>
-        ))}
-      </select>
     </article>
   );
 }
