@@ -12,7 +12,7 @@ Thin Factory connects the official **Tasks** plugin to BB's agent workflows. Wri
 - **Quick-add that keeps work connected.** Describe a task, choose its initial status and type, and create it without leaving the board. Thin Factory uses the Tasks tracker linked to the selected BB project, or creates and links one for you.
 - **Multiple thread templates on status changes.** Define multiple reusable thread templates—called triggers in Settings—for each status. When a task enters that status, every template matching its task type can start a separate agent thread. Match templates to Documentation, Task, Bug, PR Review, Research, or Investigation work.
 - **Control over every run.** Use your default provider, model, reasoning level, service tier, and permission mode. Each trigger can start a Plan or Build thread in a managed worktree or the project checkout.
-- **Reusable prompt context.** Type `/` to insert a project or user skill and `@` to reference an existing thread. Thin Factory carries those mentions and the task details into the worker prompt.
+- **Reusable prompt context.** Type `/` to select and insert a skill and `@` to reference an existing thread. Thin Factory carries those mentions and the task details into the worker prompt.
 - **Worker status on the board.** Run chips show running, done, and failed threads. Open a started thread beside the board to inspect its work.
 - **A board that stays focused.** Choose which statuses appear and automatically hide Done or Canceled tasks after a number of days. Archived tasks remain in Tasks and can be restored from **Show archived**.
 
