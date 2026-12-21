@@ -672,6 +672,48 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("task links", () => {
+      let slot: RenderedSlot;
+      let link: HTMLAnchorElement;
+
+      beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          tasks: [
+            makeBoardTask({
+              id: "t3",
+              key: "TFT-3",
+              title: "Reference task",
+              status: "todo",
+            }),
+          ],
+        });
+        link = (await slot.findByRole("link", {
+          name: "Open TFT-3 in Tasks",
+        })) as HTMLAnchorElement;
+      });
+
+      it("shows the task key as the link", () => {
+        expect(link.textContent).toBe("TFT-3");
+      });
+
+      it("links to the task in the Tasks panel", () => {
+        expect(link.getAttribute("href")).toBe("/plugins/tasks/tasks/task/TFT-3");
+      });
+
+      it("opens the task in a right split on click", () => {
+        const splitClicks: MouseEvent[] = [];
+        link.addEventListener("click", (event) => {
+          if (event.ctrlKey) {
+            splitClicks.push(event);
+            event.preventDefault();
+          }
+        });
+        fireEvent.click(link);
+        expect(splitClicks).toHaveLength(1);
+      });
+    });
+
     describe("moving a task", () => {
       let slot: RenderedSlot;
       let moveCalls: Array<Record<string, unknown>>;
