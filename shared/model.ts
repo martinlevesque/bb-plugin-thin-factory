@@ -112,6 +112,7 @@ export interface ThreadDefaults {
 export interface ThinFactoryConfig {
   defaults: ThreadDefaults;
   enabledStatuses: TaskStatus[];
+  autoArchiveDays: number;
   triggers: Record<TaskStatus, Trigger[]>;
 }
 
@@ -177,6 +178,7 @@ export function defaultConfig(): ThinFactoryConfig {
       permissionMode: "auto",
     },
     enabledStatuses: [...TASK_STATUSES],
+    autoArchiveDays: 0,
     triggers: {
       backlog: [],
       todo: [],

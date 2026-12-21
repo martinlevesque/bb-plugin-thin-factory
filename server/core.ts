@@ -30,9 +30,13 @@ import {
   type TasksTask,
 } from "./tasks";
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+const ARCHIVE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+
 export interface BoardGetArgs {
   projectId: string | null;
   preferredBbProjectId?: string | null;
+  showArchived?: boolean;
 }
 
 export interface QuickAddArgs {
@@ -53,6 +57,10 @@ export interface RenameTaskArgs {
   title: string;
 }
 
+export interface UnarchiveTaskArgs {
+  taskId: string;
+}
+
 export interface ReconcileResult {
   seeded: boolean;
   transitions: number;
@@ -64,6 +72,7 @@ export interface ThinFactoryCore {
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
   renameTask(input: RenameTaskArgs): Promise<TaskSummary>;
+  unarchiveTask(input: UnarchiveTaskArgs): Promise<TaskSummary>;
   getBoard(input: BoardGetArgs): Promise<BoardData>;
   getConfig(): Promise<ThinFactoryConfig>;
   saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig>;
@@ -160,6 +169,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const store = openStore(bb);
   const tasks = createTasksClient(bb);
   const runExclusive = createMutex();
+  let lastAutoArchiveCheck: number | null = null;
 
   async function readConfig(): Promise<ThinFactoryConfig> {
     const stored = await bb.storage.kv.get<unknown>("config");
@@ -235,6 +245,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const config = await readConfig();
       const seeded = store.isSeeded();
       const previousStates = store.loadTaskStates();
+      const archivedTaskIds = store.listArchivedTaskIds();
       const previousSignature = store.getSignature();
       const timestamp = now();
       const signature = tasksSignature(taskList);
@@ -260,6 +271,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         return previous === undefined || previous.status !== task.status;
       });
       store.replaceTaskStates(stateRows, timestamp);
+      const currentStates = store.loadTaskStates();
 
       const runs: BoardRun[] = [];
       const projectById = new Map(projectList.map((project) => [project.id, project]));
@@ -269,6 +281,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
       for (const task of transitions) {
         const firstEntry = store.recordStatusEntry(task.id, task.status, timestamp);
+        if (archivedTaskIds.has(task.id)) continue;
         if (!enabled.has(task.status)) continue;
         const taskType = taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
         const triggers = triggersForTaskType(config.triggers[task.status], taskType);
@@ -299,8 +312,32 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         }
       }
 
+      let archivesChanged = false;
+      if (
+        config.autoArchiveDays > 0 &&
+        (lastAutoArchiveCheck === null ||
+          timestamp - lastAutoArchiveCheck >= ARCHIVE_CHECK_INTERVAL_MS)
+      ) {
+        const archiveAfterMs = config.autoArchiveDays * DAY_MS;
+        for (const task of taskList) {
+          if (
+            archivedTaskIds.has(task.id) ||
+            (task.status !== "done" && task.status !== "canceled")
+          ) {
+            continue;
+          }
+          const statusSince = currentStates.get(task.id)?.statusSince ?? timestamp;
+          if (timestamp - statusSince < archiveAfterMs) continue;
+          if (store.archiveTask(task.id, timestamp)) {
+            archivedTaskIds.add(task.id);
+            archivesChanged = true;
+          }
+        }
+        lastAutoArchiveCheck = timestamp;
+      }
+
       store.setSignature(signature);
-      if (signature !== previousSignature || transitions.length > 0) {
+      if (signature !== previousSignature || transitions.length > 0 || archivesChanged) {
         bb.realtime.publish("board-changed", { reason: "tasks" });
       }
       return { seeded: false, transitions: transitions.length, runs };
@@ -389,6 +426,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const config = await readConfig();
       const current = await tasks.getTask(input.taskId);
       if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const archived = store.listArchivedTaskIds().has(current.id);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       if (current.status === input.status) {
         store.upsertTaskState(current, now());
@@ -407,6 +445,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const runs: BoardRun[] = [];
       const triggers = triggersForTaskType(config.triggers[input.status], taskType);
       if (
+        !archived &&
         config.enabledStatuses.includes(input.status) &&
         triggers.length > 0 &&
         isDefaultsReady(config.defaults)
@@ -461,6 +500,24 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       store.upsertTaskState(updated, now());
       bb.realtime.publish("board-changed", { projectId: updated.projectId });
       return summarizeTask(updated, taskType);
+    });
+
+  const unarchiveTask = (input: UnarchiveTaskArgs) =>
+    runExclusive(async (): Promise<TaskSummary> => {
+      const current = await tasks.getTask(input.taskId);
+      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
+      if (!store.listArchivedTaskIds().has(current.id)) {
+        return summarizeTask(current, taskType);
+      }
+
+      const timestamp = now();
+      store.upsertTaskState(current, timestamp);
+      store.resetStatusSince(current.id, timestamp);
+      store.recordStatusEntry(current.id, current.status, timestamp);
+      store.unarchiveTask(current.id);
+      bb.realtime.publish("board-changed", { projectId: current.projectId });
+      return summarizeTask(current, taskType);
     });
 
   const getBoard = (input: BoardGetArgs) =>
@@ -523,20 +580,27 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const selectedTrackerId = selectedProject?.tasksProjectId ?? null;
       const taskList =
         selectedTrackerId === null ? [] : await tasks.listAllTasks(selectedTrackerId);
+      const archivedTaskIds = store.listArchivedTaskIds();
       const boardTasks: BoardTask[] =
         selectedProjectId === null
           ? []
-          : taskList.map((task) => ({
-              id: task.id,
-              projectId: selectedProjectId,
-              key: task.key,
-              title: task.title,
-              status: task.status,
-              taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
-              createdAt: task.createdAt,
-              updatedAt: task.updatedAt,
-              runs: runsByTask.get(task.id) ?? [],
-            }));
+          : taskList
+              .filter((task) =>
+                input.showArchived === true
+                  ? archivedTaskIds.has(task.id)
+                  : !archivedTaskIds.has(task.id),
+              )
+              .map((task) => ({
+                id: task.id,
+                projectId: selectedProjectId,
+                key: task.key,
+                title: task.title,
+                status: task.status,
+                taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+                createdAt: task.createdAt,
+                updatedAt: task.updatedAt,
+                runs: runsByTask.get(task.id) ?? [],
+              }));
       return { projects, selectedProjectId, tasks: boardTasks };
     });
 
@@ -604,6 +668,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     quickAdd,
     moveTask,
     renameTask,
+    unarchiveTask,
     getBoard,
     getConfig,
     saveConfig,

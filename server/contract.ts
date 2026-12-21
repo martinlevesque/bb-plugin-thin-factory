@@ -135,6 +135,7 @@ export const configSchema = z
   .object({
     defaults: threadDefaultsSchema,
     enabledStatuses: z.array(taskStatusSchema).min(1, "Enable at least one status."),
+    autoArchiveDays: z.number().int().nonnegative().default(0),
     triggers: triggersSchema,
   })
   .strict()
@@ -245,6 +246,7 @@ export const rpcContract = defineRpcContract({
       .object({
         projectId: z.string().nullable(),
         preferredBbProjectId: z.string().nullable().optional(),
+        showArchived: z.boolean().default(false),
       })
       .strict(),
     output: boardDataSchema,
@@ -292,6 +294,10 @@ export const rpcContract = defineRpcContract({
         title: z.string().trim().min(1, "Task title cannot be empty."),
       })
       .strict(),
+    output: z.object({ task: taskSummarySchema }),
+  },
+  unarchive_task: {
+    input: z.object({ taskId: z.string() }).strict(),
     output: z.object({ task: taskSummarySchema }),
   },
 });

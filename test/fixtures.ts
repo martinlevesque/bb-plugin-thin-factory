@@ -167,6 +167,7 @@ export function makeConfig(
   overrides: {
     defaults?: Partial<ThreadDefaults>;
     enabledStatuses?: TaskStatus[];
+    autoArchiveDays?: number;
     triggers?: Partial<Record<TaskStatus, Trigger[]>>;
   } = {},
 ): ThinFactoryConfig {
@@ -180,6 +181,7 @@ export function makeConfig(
       ...overrides.defaults,
     },
     enabledStatuses: overrides.enabledStatuses ?? [...TASK_STATUSES],
+    autoArchiveDays: overrides.autoArchiveDays ?? 0,
     triggers: {
       backlog: [],
       todo: [],
