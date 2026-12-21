@@ -790,6 +790,33 @@ describe("Thin Factory page", () => {
       expect(option.value).toBe("investigation");
     });
 
+    it("offers Documentation as the first task type", () => {
+      const firstOption = within(taskTypeSelect).getAllByRole("option")[0] as HTMLOptionElement;
+      expect(firstOption.value).toBe("documentation");
+      expect(firstOption.textContent).toBe("Documentation");
+    });
+
+    describe("when submitting a Documentation task", () => {
+      beforeEach(async () => {
+        fireEvent.change(taskTypeSelect, { target: { value: "documentation" } });
+        fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+          target: { value: "Document the plugin" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+      });
+
+      it("sends the Documentation task type without task or bug triggers", () => {
+        expect(quickAddCalls[0]).toEqual({
+          projectId: "proj_1",
+          prompt: { text: "Document the plugin", mentions: [] },
+          status: "todo",
+          taskType: "documentation",
+          triggerIds: [],
+        });
+      });
+    });
+
     describe("after selecting the bug task type", () => {
       beforeEach(async () => {
         fireEvent.change(taskTypeSelect, { target: { value: "bug" } });

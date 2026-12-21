@@ -22,7 +22,14 @@ export type TriggerEnvironment = (typeof TRIGGER_ENVIRONMENTS)[number];
 
 export const DEFAULT_TRIGGER_ENVIRONMENT: TriggerEnvironment = "worktree";
 
-export const TASK_TYPES = ["task", "bug", "pr_review", "research", "investigation"] as const;
+export const TASK_TYPES = [
+  "documentation",
+  "task",
+  "bug",
+  "pr_review",
+  "research",
+  "investigation",
+] as const;
 
 export type TaskType = (typeof TASK_TYPES)[number];
 
