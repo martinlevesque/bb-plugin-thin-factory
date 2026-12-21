@@ -13,10 +13,22 @@ import {
 } from "../shared/model";
 import type { TasksProject, TasksTask } from "../server/tasks";
 
+export interface FakeBbProjectSource {
+  id: string;
+  projectId: string;
+  hostId: string;
+  path: string;
+  type: "local_path";
+  isDefault: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface FakeBbProject {
   id: string;
   name: string;
   kind?: "standard" | "personal";
+  sources: FakeBbProjectSource[];
 }
 
 export function makeBbProject(overrides: Partial<FakeBbProject> = {}): FakeBbProject {
@@ -24,6 +36,18 @@ export function makeBbProject(overrides: Partial<FakeBbProject> = {}): FakeBbPro
     id: "proj_1",
     name: "Thin Tracker",
     kind: "standard",
+    sources: [
+      {
+        id: "src_1",
+        projectId: "proj_1",
+        hostId: "host_1",
+        path: "/repo",
+        type: "local_path",
+        isDefault: true,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
     ...overrides,
   };
 }
@@ -129,6 +153,8 @@ export function makeTrigger(overrides: Partial<Trigger> & { id: string }): Trigg
   return {
     name: "Plan it",
     taskType: "task",
+    environment: "worktree",
+    mode: "plan",
     prompt: makeSkillMention("plan-the-work"),
     firstEntryOnly: true,
     ...overrides,

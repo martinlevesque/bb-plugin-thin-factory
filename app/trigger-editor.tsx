@@ -1,13 +1,27 @@
 import { useMemo } from "react";
 import { experimental_VoiceInputTextarea as VoiceInputTextarea } from "@get-bb/plugin-sdk/app";
-import { TASK_TYPES, type SkillOption, type TaskType, type Trigger } from "../shared/model";
+import {
+  TASK_TYPES,
+  THREAD_MODES,
+  TRIGGER_ENVIRONMENTS,
+  type SkillOption,
+  type TaskType,
+  type ThreadMode,
+  type Trigger,
+  type TriggerEnvironment,
+} from "../shared/model";
 import {
   addSkillMention,
   reconcilePromptMentions,
   removeSkillMention,
 } from "../shared/prompt";
 import { clipText } from "../shared/util";
-import { TASK_TYPE_COLORS, TASK_TYPE_LABELS } from "./labels";
+import {
+  TASK_TYPE_COLORS,
+  TASK_TYPE_LABELS,
+  THREAD_MODE_LABELS,
+  TRIGGER_ENVIRONMENT_LABELS,
+} from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
 import { TaskTypeGlyph } from "./components/task-type";
 
@@ -62,6 +76,43 @@ export function TriggerEditor({
             </option>
           ))}
         </select>
+        <label className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+          Environment:
+          <select
+            aria-label={`${statusLabel} trigger ${index + 1} environment`}
+            value={trigger.environment}
+            onChange={(event) =>
+              onChange({
+                ...trigger,
+                environment: event.target.value as TriggerEnvironment,
+              })
+            }
+            className={`${SELECT_CLASS} text-xs`}
+          >
+            {TRIGGER_ENVIRONMENTS.map((environment) => (
+              <option key={environment} value={environment}>
+                {TRIGGER_ENVIRONMENT_LABELS[environment]}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+          Thread mode:
+          <select
+            aria-label={`${statusLabel} trigger ${index + 1} thread mode`}
+            value={trigger.mode}
+            onChange={(event) =>
+              onChange({ ...trigger, mode: event.target.value as ThreadMode })
+            }
+            className={`${SELECT_CLASS} text-xs`}
+          >
+            {THREAD_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {THREAD_MODE_LABELS[mode]}
+              </option>
+            ))}
+          </select>
+        </label>
       </div>
       <div className="flex items-center gap-1.5">
         <input

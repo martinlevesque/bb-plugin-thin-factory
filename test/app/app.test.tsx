@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { fireEvent, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import {
   loadPluginApp,
   renderSlot,
@@ -880,6 +880,7 @@ describe("Thin Factory settings", () => {
         },
       });
       await slot.findByLabelText("Model");
+      await act(async () => {});
     });
 
     describe("when saving updated model and permission defaults", () => {
@@ -993,6 +994,18 @@ describe("Thin Factory settings", () => {
         expect(taskType.value).toBe("task");
       });
 
+      it("uses plan thread mode by default", () => {
+        const mode = slot.getByLabelText("To do trigger 1 thread mode") as HTMLSelectElement;
+        expect(mode.value).toBe("plan");
+      });
+
+      it("uses worktree environment by default", () => {
+        const environment = slot.getByLabelText(
+          "To do trigger 1 environment",
+        ) as HTMLSelectElement;
+        expect(environment.value).toBe("worktree");
+      });
+
       it("checks first-entry-only by default", () => {
         const firstEntry = slot.getByRole("checkbox", {
           name: "To do trigger 1 only create a thread on first entry",
@@ -1030,6 +1043,12 @@ describe("Thin Factory settings", () => {
         fireEvent.change(slot.getByLabelText("To do trigger 1 task type"), {
           target: { value: "bug" },
         });
+        fireEvent.change(slot.getByLabelText("To do trigger 1 environment"), {
+          target: { value: "project-checkout" },
+        });
+        fireEvent.change(slot.getByLabelText("To do trigger 1 thread mode"), {
+          target: { value: "build" },
+        });
         fireEvent.change(slot.getByLabelText("To do trigger 1 name"), {
           target: { value: "Triage" },
         });
@@ -1045,10 +1064,12 @@ describe("Thin Factory settings", () => {
         await waitFor(() => expect(saved).not.toBeNull());
       });
 
-      it("saves trigger type, name, and first-entry flag", () => {
+      it("saves trigger type, environment, thread mode, name, and first-entry flag", () => {
         expect(saved!.triggers.todo[0]).toMatchObject({
           name: "Triage",
           taskType: "bug",
+          environment: "project-checkout",
+          mode: "build",
           firstEntryOnly: false,
         });
       });

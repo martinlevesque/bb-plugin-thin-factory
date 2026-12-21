@@ -12,6 +12,16 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const PERMISSION_MODES = ["accept-edits", "auto", "full"] as const;
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
+export const THREAD_MODES = ["plan", "build"] as const;
+export type ThreadMode = (typeof THREAD_MODES)[number];
+
+export const DEFAULT_THREAD_MODE: ThreadMode = "plan";
+
+export const TRIGGER_ENVIRONMENTS = ["project-checkout", "worktree"] as const;
+export type TriggerEnvironment = (typeof TRIGGER_ENVIRONMENTS)[number];
+
+export const DEFAULT_TRIGGER_ENVIRONMENT: TriggerEnvironment = "worktree";
+
 export const TASK_TYPES = ["task", "bug", "pr_review", "research"] as const;
 
 export type TaskType = (typeof TASK_TYPES)[number];
@@ -62,6 +72,8 @@ export interface Trigger {
   id: string;
   name: string;
   taskType: TaskType;
+  environment: TriggerEnvironment;
+  mode: ThreadMode;
   prompt: PromptDraft;
   firstEntryOnly: boolean;
 }
