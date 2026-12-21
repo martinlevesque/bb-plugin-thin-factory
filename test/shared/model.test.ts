@@ -10,7 +10,7 @@ import { makeConfig } from "../fixtures";
 
 describe("task type constants", () => {
   it("defines the supported task types", () => {
-    expect(TASK_TYPES).toEqual(["task", "bug", "pr_review", "research"]);
+    expect(TASK_TYPES).toEqual(["task", "bug", "pr_review", "research", "investigation"]);
   });
 
   it("defines the default task type", () => {

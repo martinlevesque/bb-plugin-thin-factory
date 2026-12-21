@@ -281,6 +281,13 @@ describe("Thin Factory page", () => {
           prefix: null,
           tasksProjectId: null,
         }),
+        makeBoardProject({
+          id: "proj_conflict",
+          name: "Conflicted",
+          prefix: null,
+          tasksProjectId: null,
+          conflictingTasksProjects: ["Darkknight (DAR)", "Default (DEF)"],
+        }),
       ];
 
       let slot: RenderedSlot;
@@ -425,6 +432,35 @@ describe("Thin Factory page", () => {
           expect(createButton.disabled).toBe(true);
         });
       });
+
+      describe("after switching to a BB project with multiple linked Tasks projects", () => {
+        beforeEach(async () => {
+          fireEvent.change(statusSelect, { target: { value: "todo" } });
+          fireEvent.change(projectSelect, { target: { value: "proj_conflict" } });
+          await slot.findByText(/multiple linked Tasks projects/);
+          await waitFor(() => expect(projectSelect.value).toBe("proj_conflict"));
+        });
+
+        it("names the conflicting trackers", () => {
+          expect(
+            slot.getByText(/Darkknight \(DAR\), Default \(DEF\)\. Unlink all but one/),
+          ).toBeTruthy();
+        });
+
+        it("disables triggers for the ambiguous project", () => {
+          const planCheckbox = slot.getByRole("checkbox", {
+            name: "Plan the work",
+          }) as HTMLInputElement;
+          expect(planCheckbox.disabled).toBe(true);
+        });
+
+        it("disables task creation for the ambiguous project", () => {
+          const createButton = slot.getByRole("button", {
+            name: "Create task",
+          }) as HTMLButtonElement;
+          expect(createButton.disabled).toBe(true);
+        });
+      });
     });
   });
 
@@ -480,6 +516,13 @@ describe("Thin Factory page", () => {
       }) as HTMLInputElement;
       expect(planCheckbox.checked).toBe(true);
       expect(slot.queryByRole("checkbox", { name: "Fix bug" })).toBeNull();
+    });
+
+    it("offers investigation as a task type", () => {
+      const option = within(taskTypeSelect).getByRole("option", {
+        name: "Investigation",
+      }) as HTMLOptionElement;
+      expect(option.value).toBe("investigation");
     });
 
     describe("after selecting the bug task type", () => {
@@ -1024,6 +1067,14 @@ describe("Thin Factory settings", () => {
       it("uses the task type by default", () => {
         const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
         expect(taskType.value).toBe("task");
+      });
+
+      it("offers investigation as a task type", () => {
+        const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+        const option = within(taskType).getByRole("option", {
+          name: "Investigation",
+        }) as HTMLOptionElement;
+        expect(option.value).toBe("investigation");
       });
 
       it("uses plan thread mode by default", () => {

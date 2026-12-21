@@ -22,7 +22,7 @@ export type TriggerEnvironment = (typeof TRIGGER_ENVIRONMENTS)[number];
 
 export const DEFAULT_TRIGGER_ENVIRONMENT: TriggerEnvironment = "worktree";
 
-export const TASK_TYPES = ["task", "bug", "pr_review", "research"] as const;
+export const TASK_TYPES = ["task", "bug", "pr_review", "research", "investigation"] as const;
 
 export type TaskType = (typeof TASK_TYPES)[number];
 
@@ -30,6 +30,10 @@ export const DEFAULT_TASK_TYPE: TaskType = "task";
 
 export const NO_LINKED_TASKS_PROJECT_MESSAGE =
   "This BB project has no linked Tasks project. Link one in Tasks first.";
+
+export function multipleLinkedTasksProjectsMessage(tasksProjects: readonly string[]): string {
+  return `This BB project has multiple linked Tasks projects: ${tasksProjects.join(", ")}. Unlink all but one in Tasks.`;
+}
 
 export function isTaskType(value: unknown): value is TaskType {
   return typeof value === "string" && (TASK_TYPES as readonly string[]).includes(value);
@@ -123,6 +127,7 @@ export interface BoardProject {
   name: string;
   prefix: string | null;
   tasksProjectId: string | null;
+  conflictingTasksProjects: string[];
 }
 
 export interface BoardData {

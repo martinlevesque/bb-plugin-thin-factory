@@ -3,10 +3,8 @@ import type { FormEvent } from "react";
 import { experimental_VoiceInputTextarea as VoiceInputTextarea } from "@get-bb/plugin-sdk/app";
 import {
   DEFAULT_TASK_TYPE,
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   TASK_TYPES,
   type BoardData,
-  type BoardProject,
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
@@ -22,7 +20,7 @@ interface QuickAddFormProps {
   board: BoardData | null;
   enabledStatuses: TaskStatus[];
   selectedProjectId: string | null;
-  selectedProject: BoardProject | null;
+  projectLinkError: string | null;
   linked: boolean;
   defaultsReady: boolean;
   loading: boolean;
@@ -37,7 +35,7 @@ export function QuickAddForm({
   board,
   enabledStatuses,
   selectedProjectId,
-  selectedProject,
+  projectLinkError,
   linked,
   defaultsReady,
   loading,
@@ -246,8 +244,8 @@ export function QuickAddForm({
           {creating ? "Creating…" : "Create task"}
         </button>
       </div>
-      {selectedProject !== null && !linked ? (
-        <p className="text-xs text-muted-foreground">{NO_LINKED_TASKS_PROJECT_MESSAGE}</p>
+      {projectLinkError !== null ? (
+        <p className="text-xs text-muted-foreground">{projectLinkError}</p>
       ) : config !== null && !defaultsReady ? (
         <p className="text-xs text-muted-foreground">
           Choose a default provider and model in Settings before starting threads.{" "}

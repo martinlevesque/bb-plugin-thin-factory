@@ -201,6 +201,7 @@ const boardProjectSchema = z.object({
   name: z.string(),
   prefix: z.string().nullable(),
   tasksProjectId: z.string().nullable(),
+  conflictingTasksProjects: z.array(z.string()),
 });
 
 export const boardDataSchema = z.object({

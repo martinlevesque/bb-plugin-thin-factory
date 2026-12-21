@@ -58,6 +58,7 @@ export function makeBoardProject(overrides: Partial<BoardProject> = {}): BoardPr
     name: "Thin Tracker",
     prefix: "TFT",
     tasksProjectId: "tp_1",
+    conflictingTasksProjects: [],
     ...overrides,
   };
 }

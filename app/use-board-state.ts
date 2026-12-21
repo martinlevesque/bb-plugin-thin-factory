@@ -5,6 +5,7 @@ import {
   NO_LINKED_TASKS_PROJECT_MESSAGE,
   enabledStatusesInOrder,
   isDefaultsReady,
+  multipleLinkedTasksProjectsMessage,
   type BoardData,
   type BoardRun,
   type BoardTask,
@@ -112,7 +113,15 @@ export function useBoardState(contextProjectId: string | null) {
   );
   const selectedProject =
     board?.projects.find((project) => project.id === selectedProjectId) ?? null;
-  const linked = selectedProject !== null && selectedProject.tasksProjectId !== null;
+  const projectLinkError =
+    selectedProject === null
+      ? null
+      : selectedProject.conflictingTasksProjects.length > 0
+        ? multipleLinkedTasksProjectsMessage(selectedProject.conflictingTasksProjects)
+        : selectedProject.tasksProjectId === null
+          ? NO_LINKED_TASKS_PROJECT_MESSAGE
+          : null;
+  const linked = selectedProject !== null && projectLinkError === null;
   const defaultsReady = config !== null && isDefaultsReady(config.defaults);
 
   const selectProject = useCallback(
@@ -139,7 +148,7 @@ export function useBoardState(contextProjectId: string | null) {
         return false;
       }
       if (!linked) {
-        setActionError(NO_LINKED_TASKS_PROJECT_MESSAGE);
+        setActionError(projectLinkError ?? NO_LINKED_TASKS_PROJECT_MESSAGE);
         return false;
       }
       try {
@@ -158,7 +167,7 @@ export function useBoardState(contextProjectId: string | null) {
         return false;
       }
     },
-    [linked, refreshBoard, rpc, selectedProjectId],
+    [linked, projectLinkError, refreshBoard, rpc, selectedProjectId],
   );
 
   const moveTask = useCallback(
@@ -183,6 +192,7 @@ export function useBoardState(contextProjectId: string | null) {
     enabledStatuses,
     selectedProjectId,
     selectedProject,
+    projectLinkError,
     linked,
     defaultsReady,
     loading,

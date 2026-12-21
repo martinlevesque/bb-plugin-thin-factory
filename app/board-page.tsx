@@ -35,7 +35,7 @@ export function ThinFactoryPage() {
         board={state.board}
         enabledStatuses={state.enabledStatuses}
         selectedProjectId={state.selectedProjectId}
-        selectedProject={state.selectedProject}
+        projectLinkError={state.projectLinkError}
         linked={state.linked}
         defaultsReady={state.defaultsReady}
         loading={state.loading}
