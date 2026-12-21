@@ -417,28 +417,41 @@ describe("Thin Factory page", () => {
         beforeEach(async () => {
           fireEvent.change(statusSelect, { target: { value: "todo" } });
           fireEvent.change(projectSelect, { target: { value: "proj_other" } });
-          await slot.findByText(/This BB project has no linked Tasks project/);
           await waitFor(() => expect(projectSelect.value).toBe("proj_other"));
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Fix checkout" },
+          });
         });
 
-        it("shows the unlinked project hint", () => {
-          expect(
-            slot.getByText(/This BB project has no linked Tasks project/),
-          ).toBeTruthy();
-        });
-
-        it("disables triggers for the unlinked project", () => {
+        it("enables triggers for the unlinked project", () => {
           const planCheckbox = slot.getByRole("checkbox", {
             name: "Plan the work",
           }) as HTMLInputElement;
-          expect(planCheckbox.disabled).toBe(true);
+          expect(planCheckbox.disabled).toBe(false);
         });
 
-        it("disables task creation for the unlinked project", () => {
+        it("enables task creation for the unlinked project", () => {
           const createButton = slot.getByRole("button", {
             name: "Create task",
           }) as HTMLButtonElement;
-          expect(createButton.disabled).toBe(true);
+          expect(createButton.disabled).toBe(false);
+        });
+
+        describe("when submitting a task", () => {
+          beforeEach(async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+            await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+          });
+
+          it("quick-adds to the unlinked BB project with its selected triggers", () => {
+            expect(quickAddCalls[0]).toEqual({
+              projectId: "proj_other",
+              prompt: "Fix checkout",
+              status: "todo",
+              taskType: "task",
+              triggerIds: ["plan", "build"],
+            });
+          });
         });
       });
 
@@ -448,6 +461,9 @@ describe("Thin Factory page", () => {
           fireEvent.change(projectSelect, { target: { value: "proj_conflict" } });
           await slot.findByText(/multiple linked Tasks projects/);
           await waitFor(() => expect(projectSelect.value).toBe("proj_conflict"));
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Fix checkout" },
+          });
         });
 
         it("names the conflicting trackers", () => {

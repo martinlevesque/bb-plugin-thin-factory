@@ -79,6 +79,7 @@ const taskResultSchema = z.discriminatedUnion("ok", [
   }),
 ]);
 
+const projectResultSchema = z.object({ project: projectSchema });
 const projectsSchema = z.object({ projects: z.array(projectSchema) });
 const tasksSchema = z.object({ tasks: z.array(taskSchema) });
 const taskSchemaNullable = z.object({ task: taskSchema.nullable() });
@@ -102,6 +103,32 @@ function translateTasksError(cause: unknown): Error {
     return new Error(TASKS_UNAVAILABLE_MESSAGE);
   }
   return cause instanceof Error ? cause : new Error(message);
+}
+
+export function allocateTasksProjectPrefix(
+  name: string,
+  projects: readonly Pick<TasksProject, "prefix">[],
+): string {
+  const words = name
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, " ")
+    .split(" ")
+    .filter(Boolean);
+  let base = (
+    words.length >= 2 ? words.map((word) => word[0]).join("") : (words[0] ?? "").slice(0, 3)
+  )
+    .replace(/^[0-9]+/, "")
+    .slice(0, 10);
+  if (base === "") base = `P${words.join("").slice(0, 9)}`;
+
+  const used = new Set(projects.map((project) => project.prefix.toUpperCase()));
+  if (!used.has(base)) return base;
+  for (let number = 2; number < 10_000; number += 1) {
+    const suffix = String(number);
+    const candidate = `${base.slice(0, 10 - suffix.length)}${suffix}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  throw new Error(`Could not derive a unique Tasks project prefix from ${name}.`);
 }
 
 export function createTasksClient(bb: BbPluginApi) {
@@ -128,6 +155,24 @@ export function createTasksClient(bb: BbPluginApi) {
   }
 
   return {
+    async createProject(input: {
+      name: string;
+      prefix: string;
+      linkedBbProjectId: string;
+    }): Promise<TasksProject> {
+      const { project } = await call(
+        "createProject",
+        {
+          name: input.name,
+          prefix: input.prefix,
+          color: "slateblue",
+          folderId: null,
+          linkedBbProjectId: input.linkedBbProjectId,
+        },
+        projectResultSchema,
+      );
+      return project;
+    },
     async listProjects(): Promise<TasksProject[]> {
       const { projects } = await call("listProjects", {}, projectsSchema);
       return projects;

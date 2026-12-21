@@ -28,9 +28,6 @@ export type TaskType = (typeof TASK_TYPES)[number];
 
 export const DEFAULT_TASK_TYPE: TaskType = "task";
 
-export const NO_LINKED_TASKS_PROJECT_MESSAGE =
-  "This BB project has no linked Tasks project. Link one in Tasks first.";
-
 export function multipleLinkedTasksProjectsMessage(tasksProjects: readonly string[]): string {
   return `This BB project has multiple linked Tasks projects: ${tasksProjects.join(", ")}. Unlink all but one in Tasks.`;
 }

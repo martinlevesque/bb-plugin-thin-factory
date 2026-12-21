@@ -4,7 +4,6 @@ import { configSchema } from "./contract";
 import { spawnTrigger } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   defaultConfig,
   multipleLinkedTasksProjectsMessage,
   isDefaultsReady,
@@ -23,7 +22,12 @@ import {
 import { taskTitleFromPrompt } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
 import { openStore } from "./store";
-import { createTasksClient, type TasksProject, type TasksTask } from "./tasks";
+import {
+  allocateTasksProjectPrefix,
+  createTasksClient,
+  type TasksProject,
+  type TasksTask,
+} from "./tasks";
 
 export interface BoardGetArgs {
   projectId: string | null;
@@ -308,7 +312,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (linkedTrackers.length > 1) {
         throw new Error(duplicateTrackerMessage(linkedTrackers));
       }
-      const project = linkedTrackers[0] ?? null;
+      let project = linkedTrackers[0] ?? null;
       const config = await readConfig();
       if (!config.enabledStatuses.includes(input.status)) {
         throw new Error("That status is not enabled in Thin Factory settings.");
@@ -326,13 +330,17 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
       const title = taskTitleFromPrompt(input.prompt);
       if (title === null) throw new Error("Write a task prompt first.");
-      if (project === null) {
-        throw new Error(NO_LINKED_TASKS_PROJECT_MESSAGE);
-      }
       if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
         throw new Error(
           "Choose a default provider and model in Settings before starting threads.",
         );
+      }
+      if (project === null) {
+        project = await tasks.createProject({
+          name: bbProject.name,
+          prefix: allocateTasksProjectPrefix(bbProject.name, projectList),
+          linkedBbProjectId: bbProject.id,
+        });
       }
 
       const task = await tasks.createTask({

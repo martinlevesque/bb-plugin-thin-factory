@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server/contract";
 import {
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   enabledStatusesInOrder,
   isDefaultsReady,
   multipleLinkedTasksProjectsMessage,
@@ -114,14 +113,10 @@ export function useBoardState(contextProjectId: string | null) {
   const selectedProject =
     board?.projects.find((project) => project.id === selectedProjectId) ?? null;
   const projectLinkError =
-    selectedProject === null
-      ? null
-      : selectedProject.conflictingTasksProjects.length > 0
-        ? multipleLinkedTasksProjectsMessage(selectedProject.conflictingTasksProjects)
-        : selectedProject.tasksProjectId === null
-          ? NO_LINKED_TASKS_PROJECT_MESSAGE
-          : null;
-  const linked = selectedProject !== null && projectLinkError === null;
+    selectedProject !== null && selectedProject.conflictingTasksProjects.length > 0
+      ? multipleLinkedTasksProjectsMessage(selectedProject.conflictingTasksProjects)
+      : null;
+  const canCreate = selectedProject !== null && projectLinkError === null;
   const defaultsReady = config !== null && isDefaultsReady(config.defaults);
 
   const selectProject = useCallback(
@@ -147,8 +142,8 @@ export function useBoardState(contextProjectId: string | null) {
         setActionError("Choose a BB project first.");
         return false;
       }
-      if (!linked) {
-        setActionError(projectLinkError ?? NO_LINKED_TASKS_PROJECT_MESSAGE);
+      if (!canCreate) {
+        setActionError(projectLinkError ?? "Choose a BB project first.");
         return false;
       }
       try {
@@ -167,7 +162,7 @@ export function useBoardState(contextProjectId: string | null) {
         return false;
       }
     },
-    [linked, projectLinkError, refreshBoard, rpc, selectedProjectId],
+    [canCreate, projectLinkError, refreshBoard, rpc, selectedProjectId],
   );
 
   const moveTask = useCallback(
@@ -217,7 +212,7 @@ export function useBoardState(contextProjectId: string | null) {
     selectedProjectId,
     selectedProject,
     projectLinkError,
-    linked,
+    canCreate,
     defaultsReady,
     loading,
     configError,

@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
 import {
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   TASK_STATUSES,
   type SkillOption,
   type TaskStatus,
@@ -67,6 +66,7 @@ async function setup(
   const projects = options.projects ? [...options.projects] : [makeProject()];
   let taskList = options.tasks ? [...options.tasks] : [];
   const attachCalls: Array<{ taskId: string; threadId: string }> = [];
+  const createProjectInputs: Array<Record<string, unknown>> = [];
   const createInputs: Array<Record<string, unknown>> = [];
   const updateInputs: Array<Record<string, unknown>> = [];
   const spawnCalls: Array<Record<string, unknown>> = [];
@@ -147,6 +147,19 @@ async function setup(
           if (args.method === "listProjects") {
             if (control.failListProjects !== null) throw control.failListProjects;
             return { projects };
+          }
+          if (args.method === "createProject") {
+            createProjectInputs.push(input);
+            const project = makeProject({
+              id: `tp_auto_${createProjectInputs.length}`,
+              name: String(input.name),
+              prefix: String(input.prefix),
+              color: String(input.color),
+              folderId: input.folderId as string | null,
+              linkedBbProjectId: input.linkedBbProjectId as string | null,
+            });
+            projects.push(project);
+            return { project };
           }
           if (args.method === "listAllTasks") {
             if (control.failListAll !== null) throw control.failListAll;
@@ -237,6 +250,7 @@ async function setup(
     control,
     projects,
     attachCalls,
+    createProjectInputs,
     createInputs,
     updateInputs,
     spawnCalls,
@@ -1207,13 +1221,13 @@ describe("quickAdd", () => {
       });
     });
 
-    describe("with a disabled status", () => {
+    describe("with a disabled status on an unlinked BB project", () => {
       let error: Error | null;
 
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "proj_1",
+            projectId: "proj_2",
             prompt: "Do work",
             status: "canceled",
             triggerIds: [],
@@ -1223,6 +1237,10 @@ describe("quickAdd", () => {
 
       it("rejects the disabled status", () => {
         expect(error?.message).toContain("not enabled");
+      });
+
+      it("does not create a Tasks project", () => {
+        expect(ctx.createProjectInputs).toHaveLength(0);
       });
 
       it("does not create a task", () => {
@@ -1252,62 +1270,100 @@ describe("quickAdd", () => {
         expect(ctx.createInputs).toHaveLength(0);
       });
     });
-
-    describe("with a BB project that has no linked Tasks project", () => {
-      let error: Error | null;
-
-      beforeEach(async () => {
-        error = await captureError(
-          ctx.core.quickAdd({
-            projectId: "proj_2",
-            prompt: "Do work",
-            status: "todo",
-            triggerIds: ["s1"],
-          }),
-        );
-      });
-
-      it("rejects the unlinked project", () => {
-        expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
-      });
-
-      it("does not create a task", () => {
-        expect(ctx.createInputs).toHaveLength(0);
-      });
-    });
   });
 
-  describe("BB projects without a linked Tasks project", () => {
+  describe("with a BB project that has no linked Tasks project", () => {
     let ctx: CoreTestContext;
-    let error: Error | null;
+    let created: QuickAddResult;
 
     beforeEach(async () => {
       ctx = await setup({
+        config: makeConfig({
+          triggers: { todo: [makeTrigger({ id: "s1" })] },
+        }),
         bbProjects: [
           makeBbProject(),
           makeBbProject({ id: "proj_2", name: "Unlinked" }),
         ],
       });
-      error = await captureError(
-        ctx.core.quickAdd({
-          projectId: "proj_2",
-          prompt: "Write docs",
-          status: "backlog",
-          triggerIds: [],
-        }),
-      );
+      created = await ctx.core.quickAdd({
+        projectId: "proj_2",
+        prompt: "Write docs",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
     });
 
-    it("rejects the request", () => {
-      expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
+    it("creates and links a Tasks project", () => {
+      expect(ctx.createProjectInputs).toEqual([
+        {
+          name: "Unlinked",
+          prefix: "UNL",
+          color: "slateblue",
+          folderId: null,
+          linkedBbProjectId: "proj_2",
+        },
+      ]);
     });
 
-    it("does not create a task", () => {
-      expect(ctx.createInputs).toHaveLength(0);
+    it("creates the task in the new Tasks project", () => {
+      expect(ctx.createInputs).toEqual([
+        {
+          projectId: "tp_auto_1",
+          title: "Write docs",
+          description: "Write docs",
+          status: "todo",
+        },
+      ]);
+      expect(created.task.key).toBe("UNL-1");
     });
 
-    it("starts no runs or threads", () => {
-      expect(ctx.spawnCalls).toHaveLength(0);
+    it("starts the selected trigger in the BB project", () => {
+      expect(created.runs.map((run) => run.triggerId)).toEqual(["s1"]);
+      expect(ctx.spawnCalls[0]).toMatchObject({ projectId: "proj_2" });
+    });
+
+    describe("when loading the board", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        board = await ctx.core.getBoard({ projectId: "proj_2" });
+      });
+
+      it("uses the newly linked Tasks project", () => {
+        expect(board.projects.find((project) => project.id === "proj_2")).toMatchObject({
+          prefix: "UNL",
+          tasksProjectId: "tp_auto_1",
+        });
+        expect(board.tasks.map((task) => task.id)).toEqual([created.task.id]);
+      });
+    });
+  });
+
+  describe("with an unlinked BB project whose derived prefix is already used", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject(),
+          makeBbProject({ id: "proj_2", name: "Thin Factory Tracker" }),
+        ],
+      });
+      await ctx.core.quickAdd({
+        projectId: "proj_2",
+        prompt: "Write docs",
+        status: "backlog",
+        triggerIds: [],
+      });
+    });
+
+    it("allocates a unique prefix", () => {
+      expect(ctx.createProjectInputs[0]).toMatchObject({
+        name: "Thin Factory Tracker",
+        prefix: "TFT2",
+        linkedBbProjectId: "proj_2",
+      });
     });
   });
 

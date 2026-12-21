@@ -21,7 +21,7 @@ interface QuickAddFormProps {
   enabledStatuses: TaskStatus[];
   selectedProjectId: string | null;
   projectLinkError: string | null;
-  linked: boolean;
+  canCreate: boolean;
   defaultsReady: boolean;
   loading: boolean;
   boardError: string | null;
@@ -36,7 +36,7 @@ export function QuickAddForm({
   enabledStatuses,
   selectedProjectId,
   projectLinkError,
-  linked,
+  canCreate,
   defaultsReady,
   loading,
   boardError,
@@ -69,7 +69,7 @@ export function QuickAddForm({
       ),
     [config, initialStatus, initialTaskType],
   );
-  const canStart = linked && defaultsReady;
+  const canStart = canCreate && defaultsReady;
   const selectedTriggerIds = useMemo(
     () =>
       canStart
@@ -237,7 +237,7 @@ export function QuickAddForm({
             creating ||
             voiceActive ||
             selectedProjectId === null ||
-            !linked ||
+            !canCreate ||
             promptText.trim() === ""
           }
         >
