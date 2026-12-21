@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { BoardRun, ThinFactoryConfig, Trigger } from "../shared/model";
-import { triggerDisplayName } from "../shared/prompt";
-import { clipText, errorMessage } from "../shared/util";
+import { buildThreadTitle, triggerDisplayName } from "../shared/prompt";
+import { errorMessage } from "../shared/util";
 import type { TaskStore } from "./store";
 import type { TasksClient, TasksTask } from "./tasks";
 
@@ -163,7 +163,7 @@ export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
       model: defaults.model,
       reasoningLevel: defaults.reasoningLevel,
       permissionMode: defaults.permissionMode,
-      title: clipText(`${task.key} · ${triggerName}`, 120),
+      title: buildThreadTitle(task.key, task.title, triggerName),
       input: [
         {
           type: "text",
