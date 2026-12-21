@@ -47,6 +47,17 @@
       "./screenshots/settings.jpg"
     ]
   },
+  "files": [
+    "dist",
+    "server.ts",
+    "app.tsx",
+    "server",
+    "app",
+    "shared",
+    "PLUGIN_OVERVIEW.md",
+    "assets/robot-factory.svg",
+    "screenshots"
+  ],
   "scripts": {
     "build": "bb plugin build",
     "test": "vitest run",
