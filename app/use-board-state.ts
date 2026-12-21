@@ -186,6 +186,30 @@ export function useBoardState(contextProjectId: string | null) {
     [refreshBoard, rpc],
   );
 
+  const renameTask = useCallback(
+    async (task: BoardTask, title: string): Promise<boolean> => {
+      setActionError(null);
+      setNotice(null);
+      const nextTitle = title.trim();
+      if (nextTitle === "") {
+        setActionError("Task title cannot be empty.");
+        return false;
+      }
+      if (nextTitle === task.title) return true;
+      try {
+        const result = await rpc.call("rename_task", { taskId: task.id, title: nextTitle });
+        setNotice(`Renamed ${result.task.key}`);
+        await refreshBoard(selectedProjectRef.current);
+        return true;
+      } catch (cause) {
+        setActionError(errorMessage(cause));
+        await refreshBoard(selectedProjectRef.current);
+        return false;
+      }
+    },
+    [refreshBoard, rpc],
+  );
+
   return {
     config,
     board,
@@ -203,5 +227,6 @@ export function useBoardState(contextProjectId: string | null) {
     selectProject,
     createTask,
     moveTask,
+    renameTask,
   };
 }

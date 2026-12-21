@@ -26,6 +26,7 @@ type Core = ReturnType<typeof createCore>;
 type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
 type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
 type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
+type RenameTaskResult = Awaited<ReturnType<Core["renameTask"]>>;
 type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
 
 const DUPLICATE_LINK_ERROR =
@@ -198,7 +199,8 @@ async function setup(
             }
             const updated: TasksTask = {
               ...existing,
-              status: input.status as TaskStatus,
+              ...(input.title === undefined ? {} : { title: String(input.title) }),
+              ...(input.status === undefined ? {} : { status: input.status as TaskStatus }),
               updatedAt: "2026-01-02T00:00:00.000Z",
             };
             taskList = taskList.map((task) => (task.id === updated.id ? updated : task));
@@ -1738,6 +1740,146 @@ describe("moveTask", () => {
         expect(ctx.spawnCalls).toHaveLength(3);
       });
     });
+  });
+});
+
+describe("renameTask", () => {
+  let ctx: CoreTestContext;
+
+  beforeEach(async () => {
+    ctx = await setup({
+      config: makeConfig({
+        triggers: { todo: [makeTrigger({ id: "s_todo" })] },
+      }),
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Before",
+          description: "Keep these details",
+          status: "todo",
+        }),
+      ],
+    });
+    await ctx.core.reconcile();
+  });
+
+  describe("when renaming an existing task", () => {
+    let renamed: RenameTaskResult;
+    let signalsBeforeRename: number;
+
+    beforeEach(async () => {
+      signalsBeforeRename = ctx.host.harness.inspection.realtimeSignals.length;
+      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  After  " });
+    });
+
+    it("updates only the title through Tasks", () => {
+      expect(ctx.updateInputs).toEqual([
+        { taskId: "t1", title: "After", authorName: "Thin Factory" },
+      ]);
+    });
+
+    it("returns the updated task summary", () => {
+      expect(renamed).toEqual({
+        id: "t1",
+        key: "TFT-1",
+        title: "After",
+        status: "todo",
+        taskType: "task",
+      });
+    });
+
+    it("preserves the description and status", () => {
+      expect(ctx.tasks.find((task) => task.id === "t1")).toMatchObject({
+        title: "After",
+        description: "Keep these details",
+        status: "todo",
+      });
+    });
+
+    it("does not start status triggers", () => {
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    it("publishes a board update", () => {
+      const signals = ctx.host.harness.inspection.realtimeSignals.slice(signalsBeforeRename);
+      expect(signals).toContainEqual({
+        channel: "board-changed",
+        payload: { projectId: "tp_1" },
+      });
+    });
+
+    describe("on the next reconcile", () => {
+      let reconciled: ReconcileResult;
+
+      beforeEach(async () => {
+        reconciled = await ctx.core.reconcile();
+      });
+
+      it("does not report a status transition", () => {
+        expect(reconciled.transitions).toBe(0);
+      });
+
+      it("does not start triggers", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+  });
+
+  describe("when the task has a stored type", () => {
+    let renamed: RenameTaskResult;
+
+    beforeEach(async () => {
+      const created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Crash",
+        status: "backlog",
+        taskType: "bug",
+        triggerIds: [],
+      });
+      renamed = await ctx.core.renameTask({ taskId: created.task.id, title: "Crash on logout" });
+    });
+
+    it("preserves the task type", () => {
+      expect(renamed.taskType).toBe("bug");
+    });
+  });
+
+  describe("when the trimmed title is unchanged", () => {
+    let renamed: RenameTaskResult;
+
+    beforeEach(async () => {
+      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  Before  " });
+    });
+
+    it("returns the current task", () => {
+      expect(renamed.title).toBe("Before");
+    });
+
+    it("does not update the task", () => {
+      expect(ctx.updateInputs).toHaveLength(0);
+    });
+  });
+
+  describe("with a blank title", () => {
+    let error: Error | null;
+
+    beforeEach(async () => {
+      error = await captureError(ctx.core.renameTask({ taskId: "t1", title: "   " }));
+    });
+
+    it("rejects the rename", () => {
+      expect(error?.message).toBe("Task title cannot be empty.");
+    });
+
+    it("does not update the task", () => {
+      expect(ctx.updateInputs).toHaveLength(0);
+    });
+  });
+
+  it("rejects an unknown task", async () => {
+    await expect(ctx.core.renameTask({ taskId: "missing", title: "After" })).rejects.toThrow(
+      "Task not found",
+    );
   });
 });
 

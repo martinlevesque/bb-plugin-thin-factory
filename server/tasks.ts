@@ -162,7 +162,8 @@ export function createTasksClient(bb: BbPluginApi) {
     },
     async updateTask(input: {
       taskId: string;
-      status: TaskStatus;
+      title?: string;
+      status?: TaskStatus;
       authorName: string;
     }): Promise<TasksTask> {
       return unwrapTask(
@@ -170,7 +171,8 @@ export function createTasksClient(bb: BbPluginApi) {
           "updateTask",
           {
             taskId: input.taskId,
-            status: input.status,
+            ...(input.title === undefined ? {} : { title: input.title }),
+            ...(input.status === undefined ? {} : { status: input.status }),
             authorName: input.authorName,
           },
           taskResultSchema,

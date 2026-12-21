@@ -43,6 +43,11 @@ export interface MoveTaskArgs {
   status: TaskStatus;
 }
 
+export interface RenameTaskArgs {
+  taskId: string;
+  title: string;
+}
+
 export interface ReconcileResult {
   seeded: boolean;
   transitions: number;
@@ -53,6 +58,7 @@ export interface ThinFactoryCore {
   reconcile(): Promise<ReconcileResult>;
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
+  renameTask(input: RenameTaskArgs): Promise<TaskSummary>;
   getBoard(input: BoardGetArgs): Promise<BoardData>;
   getConfig(): Promise<ThinFactoryConfig>;
   saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig>;
@@ -417,6 +423,28 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       return { task: summarizeTask(updated, taskType), runs };
     });
 
+  const renameTask = (input: RenameTaskArgs) =>
+    runExclusive(async (): Promise<TaskSummary> => {
+      const title = input.title.trim();
+      if (title === "") throw new Error("Task title cannot be empty.");
+      const current = await tasks.getTask(input.taskId);
+      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
+      if (current.title === title) {
+        store.upsertTaskState(current, now());
+        return summarizeTask(current, taskType);
+      }
+
+      const updated = await tasks.updateTask({
+        taskId: input.taskId,
+        title,
+        authorName: "Thin Factory",
+      });
+      store.upsertTaskState(updated, now());
+      bb.realtime.publish("board-changed", { projectId: updated.projectId });
+      return summarizeTask(updated, taskType);
+    });
+
   const getBoard = (input: BoardGetArgs) =>
     runExclusive(async (): Promise<BoardData> => {
       const [bbProjectList, projectList] = await Promise.all([
@@ -557,6 +585,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     reconcile,
     quickAdd,
     moveTask,
+    renameTask,
     getBoard,
     getConfig,
     saveConfig,

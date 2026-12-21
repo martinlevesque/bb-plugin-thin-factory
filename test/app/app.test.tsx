@@ -118,6 +118,15 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
       },
       runs: [],
     }),
+    rename_task: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: input.title,
+        status: "todo",
+        taskType: "task",
+      },
+    }),
     config_set: (input) => ({ config: configSchema.parse(input.config) }),
     ...overrides,
   };
@@ -850,6 +859,206 @@ describe("Thin Factory page", () => {
 
         it("does not move the task", () => {
           expect(moveCalls).toHaveLength(0);
+        });
+      });
+    });
+
+    describe("renaming a task", () => {
+      let slot: RenderedSlot;
+      let renameCalls: Array<Record<string, unknown>>;
+      let boardTasks: BoardTask[];
+      let renameError: Error | null;
+
+      beforeEach(async () => {
+        renameCalls = [];
+        renameError = null;
+        boardTasks = [
+          makeBoardTask({
+            id: "t1",
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: "todo",
+          }),
+        ];
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          rpc: {
+            board_get: () => ({
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
+              tasks: boardTasks,
+            }),
+            rename_task: (input) => {
+              renameCalls.push(input as Record<string, unknown>);
+              if (renameError !== null) throw renameError;
+              boardTasks = boardTasks.map((task) =>
+                task.id === input.taskId ? { ...task, title: input.title } : task,
+              );
+              const task = boardTasks.find((entry) => entry.id === input.taskId)!;
+              return {
+                task: {
+                  id: task.id,
+                  key: task.key,
+                  title: task.title,
+                  status: task.status,
+                  taskType: task.taskType,
+                },
+              };
+            },
+          },
+        });
+        await slot.findByText("Fix checkout");
+      });
+
+      const openEditor = async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Rename task TFT-1" }));
+        return (await slot.findByRole("textbox", {
+          name: "Task title for TFT-1",
+        })) as HTMLTextAreaElement;
+      };
+
+      it("shows an icon-only rename action", () => {
+        const button = slot.getByRole("button", { name: "Rename task TFT-1" });
+        expect(button.textContent).toBe("");
+        expect(button.querySelector("svg")).not.toBeNull();
+      });
+
+      describe("when the editor opens", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+        });
+
+        it("opens a rename dialog", () => {
+          expect(slot.getByRole("dialog", { name: "Rename task TFT-1" })).toBeTruthy();
+        });
+
+        it("prefills the current title", () => {
+          expect(input.value).toBe("Fix checkout");
+        });
+
+        it("shows three lines in a full-width textarea", () => {
+          expect(input.rows).toBe(3);
+          expect(input.className).toContain("w-full");
+        });
+
+        it("disables dragging for the task card", () => {
+          expect(input.closest("article")!.draggable).toBe(false);
+        });
+      });
+
+      describe("when saving a changed title with Enter", () => {
+        beforeEach(async () => {
+          const input = await openEditor();
+          fireEvent.change(input, { target: { value: "  Fix checkout redirect  " } });
+          fireEvent.keyDown(input, { key: "Enter" });
+          await waitFor(() => expect(renameCalls).toHaveLength(1));
+          await slot.findByText("Fix checkout redirect");
+        });
+
+        it("sends the trimmed title", () => {
+          expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+        });
+
+        it("shows the refreshed title", () => {
+          expect(slot.getByText("Fix checkout redirect")).toBeTruthy();
+        });
+
+        it("closes the editor", () => {
+          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        });
+
+        it("announces the rename", () => {
+          expect(slot.getByText("Renamed TFT-1")).toBeTruthy();
+        });
+      });
+
+      it("saves a changed title with the Save button", async () => {
+        const input = await openEditor();
+        fireEvent.change(input, { target: { value: "Fix checkout redirect" } });
+        fireEvent.click(slot.getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(renameCalls).toHaveLength(1));
+        expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+      });
+
+      describe("when saving the unchanged title", () => {
+        beforeEach(async () => {
+          await openEditor();
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await waitFor(() =>
+            expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull(),
+          );
+        });
+
+        it("does not call the rename RPC", () => {
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      describe("with a blank title", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "   " } });
+        });
+
+        it("disables the Save button", () => {
+          expect((slot.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(
+            true,
+          );
+        });
+
+        it("does not submit with Enter", () => {
+          fireEvent.keyDown(input, { key: "Enter" });
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      describe("when pressing Escape", () => {
+        beforeEach(async () => {
+          const input = await openEditor();
+          fireEvent.change(input, { target: { value: "Discard this draft" } });
+          fireEvent.keyDown(input, { key: "Escape" });
+        });
+
+        it("restores the title view", () => {
+          expect(slot.getByText("Fix checkout")).toBeTruthy();
+          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        });
+
+        it("does not rename the task", () => {
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      it("cancels with the Cancel button", async () => {
+        const input = await openEditor();
+        fireEvent.change(input, { target: { value: "Discard this draft" } });
+        fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+        expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        expect(renameCalls).toHaveLength(0);
+      });
+
+      describe("when renaming fails", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          renameError = new Error("Rename failed");
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "Keep this draft" } });
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await slot.findByText("Rename failed");
+          await waitFor(() => expect(input.disabled).toBe(false));
+        });
+
+        it("shows the error", () => {
+          expect(slot.getByText("Rename failed")).toBeTruthy();
+        });
+
+        it("keeps the draft open", () => {
+          expect(input.value).toBe("Keep this draft");
         });
       });
     });

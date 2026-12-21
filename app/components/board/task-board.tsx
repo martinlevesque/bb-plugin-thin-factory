@@ -9,6 +9,7 @@ interface TaskBoardProps {
   enabledStatuses: TaskStatus[];
   loading: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
+  onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
   onOpenThread: (threadId: string) => void;
 }
 
@@ -18,6 +19,7 @@ export function TaskBoard({
   enabledStatuses,
   loading,
   onMoveTask,
+  onRenameTask,
   onOpenThread,
 }: TaskBoardProps) {
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
@@ -123,6 +125,7 @@ export function TaskBoard({
                           movingDisabled={movingTaskId !== null}
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
+                          onRenameTask={onRenameTask}
                           onOpenThread={onOpenThread}
                         />
                       ))}

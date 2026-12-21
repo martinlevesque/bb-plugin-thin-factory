@@ -268,4 +268,13 @@ export const rpcContract = defineRpcContract({
       runs: z.array(boardRunSchema),
     }),
   },
+  rename_task: {
+    input: z
+      .object({
+        taskId: z.string(),
+        title: z.string().trim().min(1, "Task title cannot be empty."),
+      })
+      .strict(),
+    output: z.object({ task: taskSummarySchema }),
+  },
 });

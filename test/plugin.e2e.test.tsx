@@ -63,6 +63,7 @@ describe("thin-factory plugin", () => {
           "board_get",
           "quick_add",
           "move_task",
+          "rename_task",
         ]),
       );
     });
