@@ -10,7 +10,7 @@ Thin Factory connects the official **Tasks** plugin to BB's agent workflows. Wri
 
 - **A Kanban board for agent work.** Drag tasks between enabled statuses, rename them inline, and open the full record in Tasks.
 - **Quick-add that keeps work connected.** Describe a task, choose its initial status and type, and create it without leaving the board. Thin Factory uses the Tasks tracker linked to the selected BB project, or creates and links one for you.
-- **Status-based agent triggers.** Add one or more triggers to Backlog, To do, In progress, In review, Done, or Canceled. Match triggers to Documentation, Task, Bug, PR Review, Research, or Investigation work.
+- **Multiple thread templates on status changes.** Define multiple reusable thread templates—called triggers in Settings—for each status. When a task enters that status, every template matching its task type can start a separate agent thread. Match templates to Documentation, Task, Bug, PR Review, Research, or Investigation work.
 - **Control over every run.** Use your default provider, model, reasoning level, service tier, and permission mode. Each trigger can start a Plan or Build thread in a managed worktree or the project checkout.
 - **Reusable prompt context.** Type `/` to insert a project or user skill and `@` to reference an existing thread. Thin Factory carries those mentions and the task details into the worker prompt.
 - **Worker status on the board.** Run chips show running, done, and failed threads. Open a started thread beside the board to inspect its work.
@@ -54,7 +54,7 @@ bb plugin install . --yes
 1. Install and enable **Tasks** and **Thin Factory**.
 2. Open **Settings → Extensions → Thin Factory**.
 3. Choose the default provider and model, reasoning level, and permission mode for worker threads.
-4. Add a trigger to a status. Give it a task type, environment, thread mode, and prompt. Add more triggers when the same transition should start multiple workers.
+4. Add one or more thread templates (**triggers**) to a status. Give each one a task type, environment, thread mode, and prompt. Define multiple templates when the same status change should start multiple worker threads.
 5. Open **Thin Factory** from the navigation rail.
 6. Select a BB project, describe the work, and choose its initial status and task type. Matching triggers are selected automatically when the defaults are ready; uncheck any you do not want to start immediately.
 7. Select **Create task**, then drag the card as the work progresses.
