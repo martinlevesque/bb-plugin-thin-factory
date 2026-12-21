@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   addSkillMention,
+  buildThreadTitle,
   promptPreview,
   reconcilePromptMentions,
   removeSkillMention,
@@ -162,5 +163,153 @@ describe("triggerDisplayName", () => {
         makeTrigger({ id: "s2", name: "", prompt: { text: "Build the feature", mentions: [] } }),
       ),
     ).toBe("Build the feature");
+  });
+});
+
+describe("buildThreadTitle", () => {
+  describe("when all parts fit", () => {
+    it("combines the task key, task title and trigger name", () => {
+      expect(buildThreadTitle("TFT-2", "Fix login", "Plan it")).toBe(
+        "TFT-2 · Fix login · Plan it",
+      );
+    });
+
+    it("trims components and collapses whitespace", () => {
+      expect(buildThreadTitle("  TFT-2 ", " Fix\n login ", " Plan\tit ")).toBe(
+        "TFT-2 · Fix login · Plan it",
+      );
+    });
+  });
+
+  describe("when optional parts are empty", () => {
+    it("omits an empty task title", () => {
+      expect(buildThreadTitle("TFT-2", "  ", "Plan it")).toBe("TFT-2 · Plan it");
+    });
+
+    it("omits an empty trigger name", () => {
+      expect(buildThreadTitle("TFT-2", "Fix login", "  ")).toBe("TFT-2 · Fix login");
+    });
+
+    it("omits an empty task key", () => {
+      expect(buildThreadTitle("  ", "Fix login", "Plan it")).toBe(
+        "Fix login · Plan it",
+      );
+    });
+  });
+
+  describe("when the task key is empty and the task title is too long", () => {
+    let title: string;
+
+    beforeEach(() => {
+      title = buildThreadTitle("  ", "a".repeat(200), "Plan it");
+    });
+
+    it("clips the task title while keeping the trigger name", () => {
+      expect(title).toBe(`${"a".repeat(109)}… · Plan it`);
+    });
+  });
+
+  describe("when the task title is too long", () => {
+    let title: string;
+
+    beforeEach(() => {
+      title = buildThreadTitle("TFT-2", "a".repeat(200), "Plan it");
+    });
+
+    it("clips the task title to the limit", () => {
+      expect(title.length).toBeLessThanOrEqual(120);
+      expect(title).toContain("…");
+    });
+
+    it("keeps the task key and trigger name", () => {
+      expect(title.startsWith("TFT-2 · ")).toBe(true);
+      expect(title.endsWith(" · Plan it")).toBe(true);
+    });
+  });
+
+  describe("when the trigger name is too long", () => {
+    describe("and leaves no room for the task title", () => {
+      let title: string;
+      const trigger = "x".repeat(110);
+
+      beforeEach(() => {
+        title = buildThreadTitle("TFT-2", "Fix login", trigger);
+      });
+
+      it("keeps the task key and trigger name", () => {
+        expect(title).toBe(`TFT-2 · ${trigger}`);
+      });
+    });
+
+    it("clips the trigger name to the limit", () => {
+      const title = buildThreadTitle("TFT-2", "Fix login", "x".repeat(200));
+      expect(title.length).toBeLessThanOrEqual(120);
+      expect(title.startsWith("TFT-2 · ")).toBe(true);
+      expect(title.endsWith("…")).toBe(true);
+    });
+
+    describe("and the task title is also too long", () => {
+      let title: string;
+
+      beforeEach(() => {
+        title = buildThreadTitle(
+          "TFT-2",
+          `Fix login ${"a".repeat(200)}`,
+          "x".repeat(200),
+        );
+      });
+
+      it("trims the task title first", () => {
+        expect(title).not.toContain("Fix login");
+      });
+
+      it("fits the task key and clipped trigger within the limit", () => {
+        expect(title.length).toBeLessThanOrEqual(120);
+        expect(title.startsWith("TFT-2 · ")).toBe(true);
+        expect(title.endsWith("…")).toBe(true);
+      });
+    });
+  });
+
+  describe("when the task key is too long", () => {
+    it("clips the key without a dangling separator", () => {
+      expect(buildThreadTitle("K".repeat(200), "Fix login", "Plan it")).toBe(
+        `${"K".repeat(119)}…`,
+      );
+    });
+
+    it("omits parts that cannot fit beside a nearly full key", () => {
+      expect(buildThreadTitle("K".repeat(117), "Fix login", "Plan it")).toBe(
+        "K".repeat(117),
+      );
+    });
+  });
+
+  describe("with multi-code-unit characters near the limit", () => {
+    it("clips the task title without splitting an emoji", () => {
+      expect(
+        buildThreadTitle("TFT-1", `${"a".repeat(100)}😀 tail`, "Plan it"),
+      ).toBe(`TFT-1 · ${"a".repeat(100)}… · Plan it`);
+    });
+
+    it("clips the trigger name without splitting an emoji", () => {
+      expect(buildThreadTitle("TFT-1", "", "😀".repeat(10), 20)).toBe(
+        "TFT-1 · 😀😀😀😀😀…",
+      );
+    });
+
+    it("keeps grapheme clusters intact", () => {
+      expect(buildThreadTitle("TFT-1", "", "e\u0301".repeat(20), 14)).toBe(
+        `TFT-1 · ${"e\u0301".repeat(2)}…`,
+      );
+    });
+  });
+
+  describe("with a custom length limit", () => {
+    it("fits the key, clipped task title and trigger within the limit", () => {
+      expect(buildThreadTitle("TFT-2", "Fix login", "Plan it", 20)).toBe(
+        "TFT-2 · F… · Plan it",
+      );
+    });
   });
 });

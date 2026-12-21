@@ -354,7 +354,7 @@ describe("reconcile", () => {
           reasoningLevel: "high",
           serviceTier: "fast",
           permissionMode: "auto",
-          title: "TFT-2 · Plan it",
+          title: "TFT-2 · New work · Plan it",
         });
       });
 
@@ -706,10 +706,10 @@ describe("reconcile", () => {
         expect(result.runs.map((run) => run.triggerId)).toEqual(["s_done"]);
       });
 
-      it("uses the trigger name in the thread title", () => {
+      it("uses the task title and trigger name in the thread title", () => {
         expect(ctx.spawnCalls.map((call) => call.title)).toEqual([
-          "TFT-1 · Plan it",
-          "TFT-1 · Plan it",
+          "TFT-1 · Fix login · Plan it",
+          "TFT-1 · Fix login · Plan it",
         ]);
       });
     });
@@ -946,8 +946,10 @@ describe("quickAdd", () => {
         expect(ctx.spawnCalls).toHaveLength(1);
       });
 
-      it("uses the trigger name in the thread title", () => {
-        expect(ctx.spawnCalls[0]).toMatchObject({ title: "TFT-1 · Build" });
+      it("uses the task title and trigger name in the thread title", () => {
+        expect(ctx.spawnCalls[0]).toMatchObject({
+          title: "TFT-1 · Fix the checkout bug · Build",
+        });
       });
 
       it("attaches the spawned thread to the task", () => {

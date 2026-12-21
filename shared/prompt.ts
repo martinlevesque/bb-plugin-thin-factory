@@ -1,12 +1,15 @@
 import type { PromptDraft, PromptMention, SkillOption, Trigger } from "./model";
 import { clipText } from "./util";
 
+const MAX_TITLE_LENGTH = 120;
+const THREAD_TITLE_SEPARATOR = " · ";
+
 export function taskTitleFromPrompt(prompt: string): string | null {
   const line = prompt
     .split(/\r?\n/)
     .map((entry) => entry.trim())
     .find((entry) => entry.length > 0);
-  return line === undefined ? null : clipText(line, 120);
+  return line === undefined ? null : clipText(line, MAX_TITLE_LENGTH);
 }
 
 export function promptPreview(prompt: string | PromptDraft): string {
@@ -21,6 +24,41 @@ export function promptPreview(prompt: string | PromptDraft): string {
 
 export function triggerDisplayName(trigger: Pick<Trigger, "name" | "prompt">): string {
   return trigger.name.trim() || promptPreview(trigger.prompt) || "Trigger";
+}
+
+function singleLineText(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
+
+export function buildThreadTitle(
+  taskKey: string,
+  taskTitle: string,
+  triggerName: string,
+  max = MAX_TITLE_LENGTH,
+): string {
+  const key = singleLineText(taskKey);
+  const title = singleLineText(taskTitle);
+  const trigger = singleLineText(triggerName);
+  const full = [key, title, trigger]
+    .filter((part) => part !== "")
+    .join(THREAD_TITLE_SEPARATOR);
+  if (full.length <= max) return full;
+
+  const keyPrefix = key === "" ? "" : `${key}${THREAD_TITLE_SEPARATOR}`;
+  const triggerSuffix =
+    trigger === "" ? "" : `${THREAD_TITLE_SEPARATOR}${trigger}`;
+  const titleBudget = max - keyPrefix.length - triggerSuffix.length;
+  if (title !== "" && titleBudget >= 2) {
+    return `${keyPrefix}${clipText(title, titleBudget)}${triggerSuffix}`;
+  }
+  if (trigger !== "") {
+    const triggerBudget = max - keyPrefix.length;
+    if (trigger.length <= triggerBudget) return `${keyPrefix}${trigger}`;
+    if (triggerBudget >= 2) {
+      return `${keyPrefix}${clipText(trigger, triggerBudget)}`;
+    }
+  }
+  return clipText(key || trigger || title, max);
 }
 
 export function createTriggerId(): string {
