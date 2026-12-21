@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type DragEvent } from "react";
 import type { BoardData, BoardTask, TaskStatus, ThinFactoryConfig } from "../../../shared/model";
 import { STATUS_LABELS } from "../../labels";
 import { TaskCard } from "./task-card";
@@ -21,6 +21,12 @@ export function TaskBoard({
   onOpenThread,
 }: TaskBoardProps) {
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<TaskStatus | null>(null);
+  const draggedTask =
+    draggedTaskId === null
+      ? null
+      : (board?.tasks.find((task) => task.id === draggedTaskId) ?? null);
 
   const moveTask = async (task: BoardTask, status: TaskStatus) => {
     if (movingTaskId !== null || status === task.status) return;
@@ -30,6 +36,40 @@ export function TaskBoard({
     } finally {
       setMovingTaskId(null);
     }
+  };
+
+  const clearDrag = () => {
+    setDraggedTaskId(null);
+    setDropTarget(null);
+  };
+
+  const canDropOn = (status: TaskStatus) =>
+    draggedTask !== null &&
+    movingTaskId === null &&
+    status !== draggedTask.status;
+
+  const handleDragOver = (event: DragEvent<HTMLElement>, status: TaskStatus) => {
+    if (!canDropOn(status)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    setDropTarget(status);
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLElement>, status: TaskStatus) => {
+    const relatedTarget = event.relatedTarget;
+    if (relatedTarget instanceof Node && event.currentTarget.contains(relatedTarget)) return;
+    setDropTarget((current) => (current === status ? null : current));
+  };
+
+  const handleDrop = (event: DragEvent<HTMLElement>, status: TaskStatus) => {
+    if (!canDropOn(status) || draggedTask === null) {
+      clearDrag();
+      return;
+    }
+    event.preventDefault();
+    const task = draggedTask;
+    clearDrag();
+    void moveTask(task, status);
   };
 
   if (config === null) return null;
@@ -58,7 +98,14 @@ export function TaskBoard({
                 <section
                   key={status}
                   aria-label={`${STATUS_LABELS[status]} tasks`}
-                  className="space-y-2 rounded-lg border border-border p-2"
+                  onDragOver={(event) => handleDragOver(event, status)}
+                  onDragLeave={(event) => handleDragLeave(event, status)}
+                  onDrop={(event) => handleDrop(event, status)}
+                  className={`space-y-2 rounded-lg border p-2 transition-colors ${
+                    dropTarget === status && canDropOn(status)
+                      ? "border-primary bg-state-hover"
+                      : "border-border"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <h2 className="text-xs font-medium">{STATUS_LABELS[status]}</h2>
@@ -72,8 +119,10 @@ export function TaskBoard({
                         <TaskCard
                           key={task.id}
                           task={task}
+                          dragging={draggedTaskId === task.id}
                           movingDisabled={movingTaskId !== null}
-                          onMoveTask={(entry, next) => void moveTask(entry, next)}
+                          onDragStart={setDraggedTaskId}
+                          onDragEnd={clearDrag}
                           onOpenThread={onOpenThread}
                         />
                       ))}
