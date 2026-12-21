@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { fireEvent, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import {
   loadPluginApp,
   renderSlot,
@@ -880,6 +880,7 @@ describe("Thin Factory settings", () => {
         },
       });
       await slot.findByLabelText("Model");
+      await act(async () => {});
     });
 
     describe("when saving updated model and permission defaults", () => {
