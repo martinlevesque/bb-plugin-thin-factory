@@ -31,6 +31,9 @@ type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
 
 const DUPLICATE_LINK_ERROR =
   "This BB project has multiple linked Tasks projects: Darkknight (DAR), Default (DEF). Unlink all but one in Tasks.";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const ARCHIVE_TEST_START = Date.UTC(2026, 0, 1);
 
 function makeDuplicateLinkedProjects(): TasksProject[] {
   return [
@@ -61,6 +64,7 @@ async function setup(
     tasks?: TasksTask[];
     planProviders?: string[];
     planSessionProviders?: string[];
+    now?: () => number;
   } = {},
 ) {
   const bbProjects = options.bbProjects ? [...options.bbProjects] : [makeBbProject()];
@@ -242,7 +246,7 @@ async function setup(
     },
   });
   hosts.push(host);
-  const core = createCore(host.bb);
+  const core = createCore(host.bb, { now: options.now });
   if (options.config !== undefined) await core.saveConfig(options.config);
 
   return {
@@ -265,6 +269,9 @@ async function setup(
     setTaskStatus(taskId: string, status: TaskStatus) {
       taskList = taskList.map((task) => (task.id === taskId ? { ...task, status } : task));
     },
+    editTask(taskId: string, overrides: Partial<TasksTask>) {
+      taskList = taskList.map((task) => (task.id === taskId ? { ...task, ...overrides } : task));
+    },
   };
 }
 
@@ -277,6 +284,15 @@ async function captureError(promise: Promise<unknown>): Promise<Error | null> {
   } catch (cause) {
     return cause instanceof Error ? cause : new Error(String(cause));
   }
+}
+
+async function boardTaskIds(
+  core: Core,
+  showArchived: boolean,
+  projectId = "proj_1",
+): Promise<string[]> {
+  const board = await core.getBoard({ projectId, showArchived });
+  return board.tasks.map((task) => task.id);
 }
 
 function makeTodoTriggersConfig() {
@@ -978,6 +994,422 @@ describe("reconcile", () => {
       it("does not treat the re-entry as a first entry", () => {
         expect(reentry.runs).toEqual([]);
         expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+  });
+});
+
+describe("automatic archiving", () => {
+  let timestamp: number;
+  let ctx: CoreTestContext;
+
+  beforeEach(() => {
+    timestamp = ARCHIVE_TEST_START;
+  });
+
+  describe("done and canceled tasks", () => {
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 7 }),
+        tasks: [
+          makeTask({
+            id: "t_done",
+            status: "done",
+            updatedAt: "2020-01-01T00:00:00.000Z",
+          }),
+          makeTask({ id: "t_canceled", number: 2, key: "TFT-2", status: "canceled" }),
+          makeTask({ id: "t_todo", number: 3, key: "TFT-3", status: "todo" }),
+        ],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+    });
+
+    it("keeps tasks active before the configured threshold", async () => {
+      timestamp += 7 * DAY_MS - 1;
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, false)).toEqual(["t_done", "t_canceled", "t_todo"]);
+      expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+    });
+
+    describe("at the configured threshold", () => {
+      beforeEach(async () => {
+        timestamp += 7 * DAY_MS;
+        await ctx.core.reconcile();
+      });
+
+      it("archives both done and canceled tasks", async () => {
+        expect(await boardTaskIds(ctx.core, true)).toEqual(["t_done", "t_canceled"]);
+      });
+
+      it("removes archived tasks from the default board", async () => {
+        expect(await boardTaskIds(ctx.core, false)).toEqual(["t_todo"]);
+      });
+
+      it("does not modify tasks through the Tasks plugin", () => {
+        expect(ctx.updateInputs).toEqual([]);
+      });
+
+      it("does not publish another board change on an idempotent reconcile", async () => {
+        const signalCount = ctx.host.harness.inspection.realtimeSignals.length;
+
+        await ctx.core.reconcile();
+
+        expect(ctx.host.harness.inspection.realtimeSignals).toHaveLength(signalCount);
+      });
+    });
+  });
+
+  describe("hourly archive checks", () => {
+    let lastCheck: number;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 1 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += DAY_MS - 1;
+      await ctx.core.reconcile();
+      lastCheck = timestamp;
+    });
+
+    it("does not check again before an hour has elapsed", async () => {
+      timestamp = lastCheck + 1;
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+      expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+    });
+
+    it("checks again after an hour has elapsed", async () => {
+      timestamp = lastCheck + HOUR_MS;
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+    });
+  });
+
+  describe("setting changes", () => {
+    it("applies a newly enabled threshold without restarting the core", async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 0 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += 7 * DAY_MS;
+
+      await ctx.core.saveConfig(makeConfig({ autoArchiveDays: 7 }));
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+    });
+
+    it("stops archiving after the setting is disabled", async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 7 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += 7 * DAY_MS;
+
+      await ctx.core.saveConfig(makeConfig({ autoArchiveDays: 0 }));
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+      expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+    });
+  });
+
+  describe("status timing", () => {
+    it("does not reset the archive clock for unrelated task edits", async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 7 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += 6 * DAY_MS;
+      ctx.editTask("t1", {
+        title: "Edited without a status change",
+        updatedAt: new Date(timestamp).toISOString(),
+      });
+      await ctx.core.reconcile();
+
+      timestamp += DAY_MS;
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+    });
+
+    describe("after leaving and re-entering done", () => {
+      let reenteredAt: number;
+
+      beforeEach(async () => {
+        ctx = await setup({
+          config: makeConfig({ autoArchiveDays: 7 }),
+          tasks: [makeTask({ id: "t1", status: "done" })],
+          now: () => timestamp,
+        });
+        await ctx.core.reconcile();
+        timestamp += 6 * DAY_MS;
+        ctx.setTaskStatus("t1", "todo");
+        await ctx.core.reconcile();
+        timestamp += DAY_MS / 2;
+        ctx.setTaskStatus("t1", "done");
+        await ctx.core.reconcile();
+        reenteredAt = timestamp;
+      });
+
+      it("does not archive at the previous status entry threshold", async () => {
+        timestamp = ARCHIVE_TEST_START + 7 * DAY_MS;
+        await ctx.core.reconcile();
+
+        expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+      });
+
+      it("archives at the new status entry threshold", async () => {
+        timestamp = reenteredAt + 7 * DAY_MS;
+        await ctx.core.reconcile();
+
+        expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+      });
+    });
+  });
+
+  describe("multiple linked Tasks projects", () => {
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 7 }),
+        bbProjects: [makeBbProject(), makeBbProject({ id: "proj_2", name: "Other" })],
+        projects: [
+          makeProject(),
+          makeProject({
+            id: "tp_2",
+            name: "Other",
+            prefix: "OTH",
+            linkedBbProjectId: "proj_2",
+          }),
+        ],
+        tasks: [
+          makeTask({ id: "t1", status: "done" }),
+          makeTask({ id: "t2", projectId: "tp_2", key: "OTH-1", status: "todo" }),
+        ],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += 3 * DAY_MS;
+      ctx.setTaskStatus("t2", "done");
+      await ctx.core.reconcile();
+      timestamp = ARCHIVE_TEST_START + 7 * DAY_MS;
+      await ctx.core.reconcile();
+    });
+
+    it("archives only the eligible task in the first project", async () => {
+      expect(await boardTaskIds(ctx.core, true, "proj_1")).toEqual(["t1"]);
+      expect(await boardTaskIds(ctx.core, true, "proj_2")).toEqual([]);
+    });
+
+    it("keeps the newer done task active in the second project", async () => {
+      expect(await boardTaskIds(ctx.core, false, "proj_2")).toEqual(["t2"]);
+    });
+
+    it("archives the second project task at its own threshold", async () => {
+      timestamp = ARCHIVE_TEST_START + 10 * DAY_MS;
+      await ctx.core.reconcile();
+
+      expect(await boardTaskIds(ctx.core, true, "proj_2")).toEqual(["t2"]);
+    });
+  });
+
+  describe("restart persistence", () => {
+    let reloaded: Core;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 1 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += DAY_MS;
+      reloaded = createCore(ctx.host.bb, { now: () => timestamp });
+      await reloaded.reconcile();
+    });
+
+    it("keeps archived tasks hidden after reloading the core", async () => {
+      expect(await boardTaskIds(reloaded, false)).toEqual([]);
+    });
+
+    it("lists archived tasks after another reload", async () => {
+      const reloadedAgain = createCore(ctx.host.bb, { now: () => timestamp });
+
+      expect(await boardTaskIds(reloadedAgain, true)).toEqual(["t1"]);
+    });
+  });
+
+  describe("run history", () => {
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          autoArchiveDays: 1,
+          triggers: { done: [makeTrigger({ id: "done-trigger" })] },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      ctx.setTaskStatus("t1", "done");
+      await ctx.core.reconcile();
+      timestamp += DAY_MS;
+      await ctx.core.reconcile();
+    });
+
+    it("keeps existing runs on the archived board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1", showArchived: true });
+
+      expect(board.tasks[0]?.runs).toMatchObject([
+        { triggerId: "done-trigger", state: "started", threadId: "thr_1" },
+      ]);
+    });
+  });
+
+  describe("same-status unarchive grace period", () => {
+    for (const status of ["done", "canceled"] as const) {
+      describe(`when the task remains ${status}`, () => {
+        let unarchivedAt: number;
+
+        beforeEach(async () => {
+          ctx = await setup({
+            config: makeConfig({
+              autoArchiveDays: 1,
+              triggers: {
+                done: [makeTrigger({ id: "done-trigger", firstEntryOnly: false })],
+                canceled: [makeTrigger({ id: "canceled-trigger", firstEntryOnly: false })],
+              },
+            }),
+            tasks: [makeTask({ id: "t1", status })],
+            now: () => timestamp,
+          });
+          await ctx.core.reconcile();
+          timestamp += DAY_MS;
+          await ctx.core.reconcile();
+          unarchivedAt = timestamp;
+          await ctx.core.unarchiveTask({ taskId: "t1" });
+        });
+
+        it("restores the task to the active board immediately", async () => {
+          expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+          expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+        });
+
+        it("does not modify the task through the Tasks plugin", () => {
+          expect(ctx.updateInputs).toEqual([]);
+        });
+
+        it("does not start a run", () => {
+          expect(ctx.spawnCalls).toHaveLength(0);
+        });
+
+        describe("at the next hourly archive check", () => {
+          let result: ReconcileResult;
+
+          beforeEach(async () => {
+            timestamp = unarchivedAt + HOUR_MS;
+            result = await ctx.core.reconcile();
+          });
+
+          it("keeps the task active", async () => {
+            expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+            expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+          });
+
+          it("does not replay the status transition as a trigger", () => {
+            expect(result.transitions).toBe(0);
+            expect(result.runs).toEqual([]);
+            expect(ctx.spawnCalls).toHaveLength(0);
+          });
+        });
+
+        it("keeps the task active just before the renewed threshold", async () => {
+          timestamp = unarchivedAt + DAY_MS - 1;
+          await ctx.core.reconcile();
+
+          expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+          expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+        });
+
+        it("archives the task at the renewed threshold", async () => {
+          timestamp = unarchivedAt + DAY_MS;
+          await ctx.core.reconcile();
+
+          expect(await boardTaskIds(ctx.core, false)).toEqual([]);
+          expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+        });
+      });
+    }
+  });
+
+  describe("archived task triggers", () => {
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          autoArchiveDays: 1,
+          triggers: {
+            in_progress: [
+              makeTrigger({ id: "once", firstEntryOnly: true }),
+              makeTrigger({ id: "always", firstEntryOnly: false }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      timestamp += DAY_MS;
+      await ctx.core.reconcile();
+    });
+
+    it("suppresses triggers for status changes observed while archived", async () => {
+      ctx.setTaskStatus("t1", "in_progress");
+      const result = await ctx.core.reconcile();
+
+      expect(result.runs).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    it("suppresses triggers for direct moves while archived", async () => {
+      const result = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+
+      expect(result.runs).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    describe("when unarchiving after an unobserved status change", () => {
+      beforeEach(async () => {
+        ctx.setTaskStatus("t1", "in_progress");
+        await ctx.core.unarchiveTask({ taskId: "t1" });
+      });
+
+      it("restores the task to the active board immediately", async () => {
+        expect(await boardTaskIds(ctx.core, false)).toEqual(["t1"]);
+        expect(await boardTaskIds(ctx.core, true)).toEqual([]);
+      });
+
+      it("does not replay the historical status transition on reconcile", async () => {
+        const result = await ctx.core.reconcile();
+
+        expect(result.transitions).toBe(0);
+        expect(result.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+
+      it("does not modify the task through the Tasks plugin", () => {
+        expect(ctx.updateInputs).toEqual([]);
       });
     });
   });
@@ -2102,6 +2534,30 @@ describe("config", () => {
     });
   });
 
+  describe("loading configs stored before auto-archive", () => {
+    let ctx: CoreTestContext;
+    let loaded: ThinFactoryConfig;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      const legacy = JSON.parse(JSON.stringify(makeConfig())) as {
+        autoArchiveDays?: number;
+      };
+      delete legacy.autoArchiveDays;
+      await ctx.host.bb.storage.kv.set("config", legacy);
+      loaded = await ctx.core.getConfig();
+    });
+
+    it("defaults auto-archive to disabled", () => {
+      expect(loaded.autoArchiveDays).toBe(0);
+    });
+
+    it("preserves the existing configuration", () => {
+      expect(loaded.defaults).toEqual(makeConfig().defaults);
+      expect(loaded.enabledStatuses).toEqual(makeConfig().enabledStatuses);
+    });
+  });
+
   describe("loading configs stored before newer trigger attributes", () => {
     describe("without firstEntryOnly", () => {
       let ctx: CoreTestContext;
@@ -2213,6 +2669,20 @@ describe("config", () => {
 
     beforeEach(async () => {
       ctx = await setup();
+    });
+
+    describe("with an invalid auto-archive threshold", () => {
+      it("rejects a negative number of days", async () => {
+        await expect(
+          ctx.core.saveConfig(makeConfig({ autoArchiveDays: -1 })),
+        ).rejects.toThrow();
+      });
+
+      it("rejects a fractional number of days", async () => {
+        await expect(
+          ctx.core.saveConfig(makeConfig({ autoArchiveDays: 1.5 })),
+        ).rejects.toThrow();
+      });
     });
 
     describe("with no enabled statuses", () => {

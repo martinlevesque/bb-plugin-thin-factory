@@ -16,9 +16,14 @@ export function ThinFactoryPage() {
     <PageFrame wide>
       <div className="flex items-center justify-between gap-2">
         <p className="text-sm text-muted-foreground">Add a task, then let its triggers start it.</p>
-        <button type="button" className={SECONDARY_BUTTON} onClick={openSettings}>
-          Settings
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" className={SECONDARY_BUTTON} onClick={state.toggleArchived}>
+            {state.showArchived ? "Show active" : "Show archived"}
+          </button>
+          <button type="button" className={SECONDARY_BUTTON} onClick={openSettings}>
+            Settings
+          </button>
+        </div>
       </div>
 
       {state.configError === null ? null : <Alert>{state.configError}</Alert>}
@@ -50,8 +55,10 @@ export function ThinFactoryPage() {
         board={state.board}
         enabledStatuses={state.enabledStatuses}
         loading={state.loading}
+        showArchived={state.showArchived}
         onMoveTask={state.moveTask}
         onRenameTask={state.renameTask}
+        onUnarchiveTask={state.unarchiveTask}
         onOpenThread={(threadId) => navigate.toThread(threadId, { split: true })}
       />
     </PageFrame>

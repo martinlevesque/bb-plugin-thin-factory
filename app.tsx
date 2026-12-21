@@ -14,7 +14,7 @@ export default definePluginApp((app) => {
     id: "thin-factory",
     title: "Thin Factory",
     description:
-      "Default model, statuses, and the triggers that start threads when a task enters a status.",
+      "Default model, statuses, auto-archive, and the triggers that start threads when a task enters a status.",
     component: ThinFactorySettings,
   });
 });

@@ -115,6 +115,11 @@ export function ThinFactorySettings() {
     setNotice(null);
   };
 
+  const setAutoArchiveDays = (autoArchiveDays: number) => {
+    setDraft((current) => (current === null ? null : { ...current, autoArchiveDays }));
+    setNotice(null);
+  };
+
   const addTrigger = (status: TaskStatus) => {
     setDraft((current) => {
       if (current === null) return null;
@@ -178,6 +183,7 @@ export function ThinFactorySettings() {
       enabledStatuses: TASK_STATUSES.filter((status) =>
         draft.enabledStatuses.includes(status),
       ),
+      autoArchiveDays: draft.autoArchiveDays,
       triggers: Object.fromEntries(
         TASK_STATUSES.map((status) => [
           status,
@@ -195,6 +201,10 @@ export function ThinFactorySettings() {
         ]),
       ) as Record<TaskStatus, Trigger[]>,
     };
+    if (!Number.isSafeInteger(normalized.autoArchiveDays) || normalized.autoArchiveDays < 0) {
+      setSaveError("Auto-archive days must be a whole number of 0 or more.");
+      return;
+    }
     if (normalized.enabledStatuses.length === 0) {
       setSaveError("Enable at least one status.");
       return;
@@ -286,6 +296,27 @@ export function ThinFactorySettings() {
             );
           })}
         </div>
+      </section>
+
+      <section className="space-y-2">
+        <label htmlFor="thin-factory-auto-archive-days" className="text-sm font-medium">
+          Auto-archive after (days)
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Archive tasks that have stayed Done or Canceled for this many days. Use 0 to disable
+          auto-archive.
+        </p>
+        <input
+          id="thin-factory-auto-archive-days"
+          type="number"
+          min={0}
+          step={1}
+          value={draft.autoArchiveDays}
+          onChange={(event) =>
+            setAutoArchiveDays(event.target.value === "" ? 0 : Number(event.target.value))
+          }
+          className="w-28 rounded-md border border-border bg-background px-2 py-1 text-sm"
+        />
       </section>
 
       <section className="space-y-2">

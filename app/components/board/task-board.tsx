@@ -8,8 +8,10 @@ interface TaskBoardProps {
   board: BoardData | null;
   enabledStatuses: TaskStatus[];
   loading: boolean;
+  showArchived: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
 
@@ -18,8 +20,10 @@ export function TaskBoard({
   board,
   enabledStatuses,
   loading,
+  showArchived,
   onMoveTask,
   onRenameTask,
+  onUnarchiveTask,
   onOpenThread,
 }: TaskBoardProps) {
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
@@ -46,6 +50,7 @@ export function TaskBoard({
   };
 
   const canDropOn = (status: TaskStatus) =>
+    !showArchived &&
     draggedTask !== null &&
     movingTaskId === null &&
     status !== draggedTask.status;
@@ -77,7 +82,7 @@ export function TaskBoard({
   if (config === null) return null;
 
   return (
-    <section aria-label="Task board" className="space-y-2">
+    <section aria-label={showArchived ? "Archived task board" : "Task board"} className="space-y-2">
       {board === null ? (
         loading ? (
           <p className="text-sm text-muted-foreground">Loading tasks…</p>
@@ -86,6 +91,29 @@ export function TaskBoard({
         <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
           No active BB projects yet.
         </div>
+      ) : showArchived ? (
+        board.tasks.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
+            No archived tasks.
+          </div>
+        ) : (
+          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+            {board.tasks.map((task) => (
+              <TaskCard
+                key={`archived-${task.id}`}
+                task={task}
+                archived
+                dragging={false}
+                movingDisabled
+                onDragStart={setDraggedTaskId}
+                onDragEnd={clearDrag}
+                onRenameTask={onRenameTask}
+                onUnarchiveTask={onUnarchiveTask}
+                onOpenThread={onOpenThread}
+              />
+            ))}
+          </div>
+        )
       ) : (
         <div className="overflow-x-auto">
           <div
@@ -121,11 +149,13 @@ export function TaskBoard({
                         <TaskCard
                           key={task.id}
                           task={task}
+                          archived={false}
                           dragging={draggedTaskId === task.id}
                           movingDisabled={movingTaskId !== null}
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
                           onRenameTask={onRenameTask}
+                          onUnarchiveTask={onUnarchiveTask}
                           onOpenThread={onOpenThread}
                         />
                       ))}

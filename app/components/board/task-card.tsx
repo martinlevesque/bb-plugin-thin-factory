@@ -2,16 +2,19 @@ import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
 import type { BoardTask } from "../../../shared/model";
 import { SECONDARY_BUTTON_SMALL, TEXTAREA_CLASS } from "../../styles";
+import { STATUS_LABELS } from "../../labels";
 import { RunChip } from "../run-chip";
 import { TaskTypeBadge } from "../task-type";
 
 interface TaskCardProps {
   task: BoardTask;
+  archived: boolean;
   dragging: boolean;
   movingDisabled: boolean;
   onDragStart: (taskId: string) => void;
   onDragEnd: () => void;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
 
@@ -98,16 +101,19 @@ function RenameTaskDialog({
 
 export function TaskCard({
   task,
+  archived,
   dragging,
   movingDisabled,
   onDragStart,
   onDragEnd,
   onRenameTask,
+  onUnarchiveTask,
   onOpenThread,
 }: TaskCardProps) {
   const [renaming, setRenaming] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [saving, setSaving] = useState(false);
+  const [unarchiving, setUnarchiving] = useState(false);
 
   const startRenaming = () => {
     setDraftTitle(task.title);
@@ -134,11 +140,21 @@ export function TaskCard({
     }
   };
 
+  const unarchive = async () => {
+    if (unarchiving) return;
+    setUnarchiving(true);
+    try {
+      await onUnarchiveTask(task);
+    } finally {
+      setUnarchiving(false);
+    }
+  };
+
   return (
     <article
-      draggable={!movingDisabled && !renaming}
+      draggable={!archived && !movingDisabled && !renaming}
       onDragStart={(event) => {
-        if (movingDisabled || renaming) {
+        if (archived || movingDisabled || renaming) {
           event.preventDefault();
           return;
         }
@@ -148,7 +164,7 @@ export function TaskCard({
       }}
       onDragEnd={onDragEnd}
       className={`space-y-1.5 rounded-md border border-border p-2 transition-opacity ${
-        movingDisabled || renaming ? "" : "cursor-grab active:cursor-grabbing"
+        archived || movingDisabled || renaming ? "" : "cursor-grab active:cursor-grabbing"
       } ${dragging ? "opacity-50" : ""}`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
@@ -184,27 +200,42 @@ export function TaskCard({
         </UrlLink>
         <TaskTypeBadge taskType={task.taskType} />
         <span className="min-w-0 break-words text-sm font-medium">{task.title}</span>
-        <button
-          type="button"
-          aria-label={`Rename task ${task.key}`}
-          title="Rename task"
-          onClick={startRenaming}
-          className="ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-        >
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            aria-hidden="true"
-            className="h-3.5 w-3.5"
+        {archived ? (
+          <span className="text-xs text-muted-foreground">{STATUS_LABELS[task.status]}</span>
+        ) : null}
+        {archived ? (
+          <button
+            type="button"
+            aria-label={`Unarchive ${task.key}`}
+            disabled={unarchiving}
+            onClick={() => void unarchive()}
+            className={`${SECONDARY_BUTTON_SMALL} ml-auto`}
           >
-            <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-            <path d="m15 5 4 4" />
-          </svg>
-        </button>
+            {unarchiving ? "Unarchiving…" : "Unarchive"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            aria-label={`Rename task ${task.key}`}
+            title="Rename task"
+            onClick={startRenaming}
+            className="ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={2}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+              className="h-3.5 w-3.5"
+            >
+              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+              <path d="m15 5 4 4" />
+            </svg>
+          </button>
+        )}
       </div>
       {task.runs.length > 0 ? (
         <div className="flex flex-wrap gap-1">
@@ -213,7 +244,7 @@ export function TaskCard({
           ))}
         </div>
       ) : null}
-      {renaming ? (
+      {renaming && !archived ? (
         <RenameTaskDialog
           task={task}
           draftTitle={draftTitle}

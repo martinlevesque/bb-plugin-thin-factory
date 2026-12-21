@@ -14,6 +14,7 @@ export interface TaskStateRow {
   taskId: string;
   projectId: string;
   status: TaskStatus;
+  statusSince: number;
   updatedAt: number;
 }
 
@@ -58,6 +59,11 @@ const MIGRATIONS = [
     task_id TEXT PRIMARY KEY,
     mentions_json TEXT NOT NULL
   )`,
+  `ALTER TABLE task_state ADD COLUMN status_since INTEGER NOT NULL DEFAULT 0`,
+  `CREATE TABLE IF NOT EXISTS archived_tasks (
+    task_id TEXT PRIMARY KEY,
+    archived_at INTEGER NOT NULL
+  )`,
 ];
 
 interface RunRow {
@@ -84,6 +90,7 @@ export interface TaskStore {
     task: { id: string; projectId: string; status: TaskStatus },
     now: number,
   ): void;
+  resetStatusSince(taskId: string, now: number): void;
   isSeeded(): boolean;
   markSeeded(): void;
   getSignature(): string | null;
@@ -91,6 +98,9 @@ export interface TaskStore {
   insertRun(run: BoardRun): void;
   listRuns(): BoardRun[];
   recordStatusEntry(taskId: string, status: TaskStatus, now: number): boolean;
+  archiveTask(taskId: string, now: number): boolean;
+  unarchiveTask(taskId: string): boolean;
+  listArchivedTaskIds(): Set<string>;
   getTaskType(taskId: string): TaskType | null;
   setTaskType(taskId: string, taskType: TaskType): void;
   loadTaskTypes(): Map<string, TaskType>;
@@ -115,11 +125,12 @@ function createStore(db: Db): TaskStore {
   return {
     loadTaskStates() {
       const rows = db
-        .prepare("SELECT task_id, project_id, status, updated_at FROM task_state")
+        .prepare("SELECT task_id, project_id, status, status_since, updated_at FROM task_state")
         .all() as Array<{
         task_id: string;
         project_id: string;
         status: TaskStatus;
+        status_since: number;
         updated_at: number;
       }>;
       const states = new Map<string, TaskStateRow>();
@@ -128,6 +139,7 @@ function createStore(db: Db): TaskStore {
           taskId: row.task_id,
           projectId: row.project_id,
           status: row.status,
+          statusSince: row.status_since,
           updatedAt: row.updated_at,
         });
       }
@@ -135,25 +147,43 @@ function createStore(db: Db): TaskStore {
     },
     replaceTaskStates(tasks, now) {
       const replace = db.transaction(() => {
+        const previousRows = db
+          .prepare("SELECT task_id, status, status_since FROM task_state")
+          .all() as Array<{ task_id: string; status: TaskStatus; status_since: number }>;
+        const previousStates = new Map(previousRows.map((row) => [row.task_id, row]));
         db.prepare("DELETE FROM task_state").run();
         const insert = db.prepare(
-          "INSERT INTO task_state (task_id, project_id, status, updated_at) VALUES (?, ?, ?, ?)",
+          `INSERT INTO task_state (task_id, project_id, status, status_since, updated_at)
+          VALUES (?, ?, ?, ?, ?)`,
         );
         for (const task of tasks) {
-          insert.run(task.id, task.projectId, task.status, now);
+          const previous = previousStates.get(task.id);
+          const statusSince =
+            previous?.status === task.status && previous.status_since > 0
+              ? previous.status_since
+              : now;
+          insert.run(task.id, task.projectId, task.status, statusSince, now);
         }
       });
       replace();
     },
     upsertTaskState(task, now) {
       db.prepare(
-        `INSERT INTO task_state (task_id, project_id, status, updated_at)
-        VALUES (?, ?, ?, ?)
+        `INSERT INTO task_state (task_id, project_id, status, status_since, updated_at)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
           project_id = excluded.project_id,
           status = excluded.status,
+          status_since = CASE
+            WHEN task_state.status = excluded.status AND task_state.status_since > 0
+              THEN task_state.status_since
+            ELSE excluded.status_since
+          END,
           updated_at = excluded.updated_at`,
-      ).run(task.id, task.projectId, task.status, now);
+      ).run(task.id, task.projectId, task.status, now, now);
+    },
+    resetStatusSince(taskId, now) {
+      db.prepare("UPDATE task_state SET status_since = ? WHERE task_id = ?").run(now, taskId);
     },
     isSeeded() {
       return getMeta("seeded") === "1";
@@ -216,6 +246,22 @@ function createStore(db: Db): TaskStore {
         )
         .run(taskId, status, now);
       return result.changes > 0;
+    },
+    archiveTask(taskId, now) {
+      const result = db
+        .prepare("INSERT OR IGNORE INTO archived_tasks (task_id, archived_at) VALUES (?, ?)")
+        .run(taskId, now);
+      return result.changes > 0;
+    },
+    unarchiveTask(taskId) {
+      const result = db.prepare("DELETE FROM archived_tasks WHERE task_id = ?").run(taskId);
+      return result.changes > 0;
+    },
+    listArchivedTaskIds() {
+      const rows = db.prepare("SELECT task_id FROM archived_tasks").all() as Array<{
+        task_id: string;
+      }>;
+      return new Set(rows.map((row) => row.task_id));
     },
     getTaskType(taskId) {
       const row = db

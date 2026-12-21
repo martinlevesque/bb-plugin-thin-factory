@@ -133,6 +133,15 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
         taskType: "task",
       },
     }),
+    unarchive_task: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: "Fix login",
+        status: "done",
+        taskType: "task",
+      },
+    }),
     config_set: (input) => ({ config: configSchema.parse(input.config) }),
     ...overrides,
   };
@@ -1346,6 +1355,109 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("archived tasks", () => {
+      const activeTask = makeBoardTask({
+        id: "t_active",
+        key: "TFT-1",
+        title: "Active work",
+        status: "todo",
+      });
+      const archivedTask = makeBoardTask({
+        id: "t_archived",
+        key: "TFT-9",
+        title: "Archived work",
+        status: "done",
+      });
+      let slot: RenderedSlot;
+      let archived: boolean;
+      let boardCalls: Array<Record<string, unknown>>;
+      let unarchiveCalls: Array<Record<string, unknown>>;
+
+      beforeEach(async () => {
+        archived = true;
+        boardCalls = [];
+        unarchiveCalls = [];
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo", "done"] }),
+          rpc: {
+            board_get: (input) => {
+              boardCalls.push(input as Record<string, unknown>);
+              return {
+                projects: [makeBoardProject()],
+                selectedProjectId: "proj_1",
+                tasks: input.showArchived
+                  ? archived
+                    ? [archivedTask]
+                    : []
+                  : [activeTask, ...(archived ? [] : [archivedTask])],
+              };
+            },
+            unarchive_task: (input) => {
+              unarchiveCalls.push(input as Record<string, unknown>);
+              archived = false;
+              return {
+                task: {
+                  id: archivedTask.id,
+                  key: archivedTask.key,
+                  title: archivedTask.title,
+                  status: archivedTask.status,
+                  taskType: archivedTask.taskType,
+                },
+              };
+            },
+          },
+        });
+        await slot.findByText("Active work");
+      });
+
+      it("requests the active board by default", () => {
+        expect(boardCalls[0]).toMatchObject({ showArchived: false });
+      });
+
+      describe("when showing archived tasks", () => {
+        beforeEach(async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Show archived" }));
+          await slot.findByText("Archived work");
+        });
+
+        it("requests the archived board", () => {
+          expect(boardCalls[boardCalls.length - 1]).toMatchObject({ showArchived: true });
+        });
+
+        it("hides active tasks from the archived view", () => {
+          expect(slot.queryByText("Active work")).toBeNull();
+        });
+
+        it("makes the archived task card read-only", () => {
+          const card = slot.getByText("Archived work").closest("article") as HTMLElement;
+
+          expect(card.draggable).toBe(false);
+          expect(slot.queryByRole("button", { name: "Rename task TFT-9" })).toBeNull();
+        });
+
+        describe("when unarchiving the task", () => {
+          beforeEach(async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Unarchive TFT-9" }));
+            await waitFor(() => expect(unarchiveCalls).toHaveLength(1));
+          });
+
+          it("calls the unarchive RPC", () => {
+            expect(unarchiveCalls[0]).toEqual({ taskId: "t_archived" });
+          });
+
+          it("removes the task from the archived view", async () => {
+            expect(await slot.findByText("No archived tasks.")).toBeTruthy();
+          });
+
+          it("restores the task when returning to the active board", async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Show active" }));
+
+            expect(await slot.findByText("Archived work")).toBeTruthy();
+          });
+        });
+      });
+    });
+
     describe("realtime updates", () => {
       let slot: RenderedSlot;
       let boardCalls: number;
@@ -1541,6 +1653,55 @@ describe("Thin Factory settings", () => {
           prompt: { text: "Verify it", mentions: [] },
           firstEntryOnly: false,
         });
+      });
+    });
+  });
+
+  describe("auto-archive settings", () => {
+    let slot: RenderedSlot;
+    let saved: ThinFactoryConfig | null;
+
+    beforeEach(async () => {
+      saved = null;
+      slot = mountSettingsWith(makeConfig({ autoArchiveDays: 14 }), {
+        onSave: (config) => {
+          saved = config;
+        },
+      });
+      await slot.findByLabelText("Auto-archive after (days)");
+    });
+
+    it("loads the configured threshold", () => {
+      const input = slot.getByLabelText("Auto-archive after (days)") as HTMLInputElement;
+
+      expect(input.value).toBe("14");
+    });
+
+    describe("when saving zero days", () => {
+      beforeEach(async () => {
+        fireEvent.change(slot.getByLabelText("Auto-archive after (days)"), {
+          target: { value: "0" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("disables auto-archive in the saved config", () => {
+        expect(saved!.autoArchiveDays).toBe(0);
+      });
+    });
+
+    describe("with a negative threshold", () => {
+      beforeEach(async () => {
+        fireEvent.change(slot.getByLabelText("Auto-archive after (days)"), {
+          target: { value: "-1" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await slot.findByText("Auto-archive days must be a whole number of 0 or more.");
+      });
+
+      it("does not save the invalid config", () => {
+        expect(saved).toBeNull();
       });
     });
   });

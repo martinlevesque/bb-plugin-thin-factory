@@ -39,6 +39,7 @@ export function useBoardState(contextProjectId: string | null) {
   const [config, setConfig] = useState<ThinFactoryConfig | null>(null);
   const [board, setBoard] = useState<BoardData | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
   const [loading, setLoading] = useState(true);
   const [configError, setConfigError] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
@@ -46,6 +47,7 @@ export function useBoardState(contextProjectId: string | null) {
   const [notice, setNotice] = useState<string | null>(null);
 
   const selectedProjectRef = useRef<string | null>(null);
+  const showArchivedRef = useRef(false);
   const preferredBbProjectRef = useRef<string | null>(contextProjectId);
   const boardSeqRef = useRef(0);
   const configSeqRef = useRef(0);
@@ -73,6 +75,7 @@ export function useBoardState(contextProjectId: string | null) {
         const result = await rpc.call("board_get", {
           projectId,
           preferredBbProjectId: preferredBbProjectRef.current,
+          showArchived: showArchivedRef.current,
         });
         if (seq !== boardSeqRef.current) return;
         setBoard(result);
@@ -130,6 +133,16 @@ export function useBoardState(contextProjectId: string | null) {
     },
     [refreshBoard],
   );
+
+  const toggleArchived = useCallback(() => {
+    const next = !showArchivedRef.current;
+    showArchivedRef.current = next;
+    setShowArchived(next);
+    setBoard(null);
+    setActionError(null);
+    setNotice(null);
+    void refreshBoard(selectedProjectRef.current);
+  }, [refreshBoard]);
 
   const createTask = useCallback(
     async (input: QuickAddInput): Promise<boolean> => {
@@ -206,11 +219,28 @@ export function useBoardState(contextProjectId: string | null) {
     [refreshBoard, rpc],
   );
 
+  const unarchiveTask = useCallback(
+    async (task: BoardTask) => {
+      setActionError(null);
+      setNotice(null);
+      try {
+        const result = await rpc.call("unarchive_task", { taskId: task.id });
+        setNotice(`Unarchived ${result.task.key}`);
+        await refreshBoard(selectedProjectRef.current);
+      } catch (cause) {
+        setActionError(errorMessage(cause));
+        await refreshBoard(selectedProjectRef.current);
+      }
+    },
+    [refreshBoard, rpc],
+  );
+
   return {
     config,
     board,
     enabledStatuses,
     selectedProjectId,
+    showArchived,
     selectedProject,
     projectLinkError,
     canCreate,
@@ -221,8 +251,10 @@ export function useBoardState(contextProjectId: string | null) {
     actionError,
     notice,
     selectProject,
+    toggleArchived,
     createTask,
     moveTask,
     renameTask,
+    unarchiveTask,
   };
 }
