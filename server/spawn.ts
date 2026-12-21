@@ -6,6 +6,83 @@ import { clipText, errorMessage } from "../shared/util";
 import type { TaskStore } from "./store";
 import type { TasksClient, TasksTask } from "./tasks";
 
+const BUILTIN_PLAN_COMMAND_TEXT = "/plan";
+const BUILTIN_PLAN_COMMAND_RESOURCE = {
+  kind: "command",
+  source: "command",
+  trigger: "/",
+  name: "plan",
+  origin: "builtin",
+  label: "plan",
+  argumentHint: null,
+} as const;
+
+type PlanLaunch =
+  | { kind: "command" }
+  | { kind: "session-option"; optionId: string };
+
+function isPlanModeOption(option: {
+  type: string;
+  id: string;
+  category?: string;
+  values?: ReadonlyArray<{ id: string }>;
+}): boolean {
+  return (
+    option.type === "select" &&
+    (option.id === "mode" || option.category === "mode") &&
+    (option.values?.some((value) => value.id === "plan") ?? false)
+  );
+}
+
+async function resolvePlanLaunch(
+  bb: BbPluginApi,
+  args: { providerId: string; model: string; hostId: string; projectId: string },
+): Promise<PlanLaunch | null> {
+  let isOpencode = args.providerId === "acp-opencode";
+  try {
+    const providers = await bb.sdk.providers.list({ hostId: args.hostId });
+    const provider = providers.find((entry) => entry.id === args.providerId);
+    if (provider?.composerActions.some((action) => action.kind === "plan")) {
+      return { kind: "command" };
+    }
+    if (provider?.strings?.installUrl?.includes("opencode.ai")) isOpencode = true;
+  } catch (cause) {
+    bb.log.warn(
+      `could not inspect plan support for provider "${args.providerId}": ${errorMessage(cause)}`,
+    );
+  }
+  try {
+    const catalog = await bb.sdk.providers.models({
+      providerId: args.providerId,
+      hostId: args.hostId,
+      projectId: args.projectId,
+      selectedModel: args.model,
+    });
+    const model = [...catalog.models, ...catalog.selectedOnlyModels].find(
+      (entry) => entry.id === args.model || entry.model === args.model,
+    );
+    const option = model?.sessionOptions?.find(isPlanModeOption);
+    if (option !== undefined) return { kind: "session-option", optionId: option.id };
+  } catch (cause) {
+    bb.log.warn(
+      `could not inspect plan options for provider "${args.providerId}": ${errorMessage(cause)}`,
+    );
+  }
+  if (isOpencode) return { kind: "session-option", optionId: "mode" };
+  return null;
+}
+
+async function resolveProjectHostId(bb: BbPluginApi, projectId: string): Promise<string> {
+  const projects = await bb.sdk.projects.list();
+  const project = projects.find((entry) => entry.id === projectId);
+  const source =
+    project?.sources.find((entry) => entry.isDefault) ?? project?.sources[0];
+  if (source === undefined) {
+    throw new Error(`Project ${projectId} has no source to run threads in.`);
+  }
+  return source.hostId;
+}
+
 export function buildTaskContext(
   task: Pick<TasksTask, "key" | "title" | "description">,
 ): string {
@@ -47,9 +124,41 @@ export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
   try {
     const promptText = trigger.prompt.text.trimEnd();
     const taskContext = buildTaskContext(task);
+    const body = `${promptText}\n\n${taskContext}`;
+    const hostId = await resolveProjectHostId(bb, bbProjectId);
+    const planLaunch =
+      trigger.mode === "plan"
+        ? await resolvePlanLaunch(bb, {
+            providerId: defaults.providerId,
+            model: defaults.model,
+            hostId,
+            projectId: bbProjectId,
+          })
+        : null;
+    if (trigger.mode === "plan" && planLaunch === null) {
+      bb.log.warn(
+        `provider "${defaults.providerId}" has no plan mode; starting "${triggerName}" in build mode`,
+      );
+    }
+    const planMode = planLaunch?.kind === "command";
+    const prefixLength = planMode ? BUILTIN_PLAN_COMMAND_TEXT.length + 1 : 0;
     const spawnArgs: Parameters<typeof bb.sdk.threads.spawn>[0] = {
       projectId: bbProjectId,
-      environment: { type: "project-default" },
+      environment:
+        trigger.environment === "project-checkout"
+          ? {
+              type: "host",
+              hostId,
+              workspace: { type: "unmanaged", path: null },
+            }
+          : {
+              type: "host",
+              hostId,
+              workspace: {
+                type: "managed-worktree",
+                baseBranch: { kind: "default" },
+              },
+            },
       providerId: defaults.providerId,
       model: defaults.model,
       reasoningLevel: defaults.reasoningLevel,
@@ -58,17 +167,31 @@ export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
       input: [
         {
           type: "text",
-          text: `${promptText}\n\n${taskContext}`,
-          mentions: trigger.prompt.mentions.map((mention) => ({
-            start: mention.start,
-            end: mention.end,
-            resource: { ...mention.resource },
-          })),
+          text: planMode ? `${BUILTIN_PLAN_COMMAND_TEXT} ${body}` : body,
+          mentions: [
+            ...(planMode
+              ? [
+                  {
+                    start: 0,
+                    end: BUILTIN_PLAN_COMMAND_TEXT.length,
+                    resource: { ...BUILTIN_PLAN_COMMAND_RESOURCE },
+                  },
+                ]
+              : []),
+            ...trigger.prompt.mentions.map((mention) => ({
+              start: mention.start + prefixLength,
+              end: mention.end + prefixLength,
+              resource: { ...mention.resource },
+            })),
+          ],
         },
       ],
     };
     if (defaults.serviceTier !== undefined && defaults.serviceTier !== "") {
       spawnArgs.serviceTier = defaults.serviceTier;
+    }
+    if (planLaunch?.kind === "session-option") {
+      spawnArgs.sessionOptions = { [planLaunch.optionId]: "plan" };
     }
     const thread = await bb.sdk.threads.spawn(spawnArgs);
     threadId = thread.id;

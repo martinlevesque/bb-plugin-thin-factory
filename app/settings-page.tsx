@@ -8,6 +8,8 @@ import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/ap
 import type { rpcContract } from "../server/contract";
 import {
   DEFAULT_TASK_TYPE,
+  DEFAULT_THREAD_MODE,
+  DEFAULT_TRIGGER_ENVIRONMENT,
   TASK_STATUSES,
   enabledStatusesInOrder,
   isDefaultsReady,
@@ -120,6 +122,8 @@ export function ThinFactorySettings() {
         id: createTriggerId(),
         name: "",
         taskType: DEFAULT_TASK_TYPE,
+        environment: DEFAULT_TRIGGER_ENVIRONMENT,
+        mode: DEFAULT_THREAD_MODE,
         prompt: { text: "", mentions: [] },
         firstEntryOnly: true,
       };

@@ -127,6 +127,17 @@ function tasksSignature(tasks: readonly TasksTask[]): string {
   return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
 }
 
+function stripLegacyThreadMode(stored: unknown): unknown {
+  if (typeof stored !== "object" || stored === null) return stored;
+  const record = stored as Record<string, unknown>;
+  const defaults = record.defaults;
+  if (typeof defaults !== "object" || defaults === null || !("mode" in defaults)) {
+    return stored;
+  }
+  const { mode: _legacyMode, ...cleanDefaults } = defaults as Record<string, unknown>;
+  return { ...record, defaults: cleanDefaults };
+}
+
 export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFactoryCore {
   const pollMs = options.pollMs ?? 5000;
   const now = options.now ?? (() => Date.now());
@@ -137,7 +148,8 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   async function readConfig(): Promise<ThinFactoryConfig> {
     const stored = await bb.storage.kv.get<unknown>("config");
     if (stored === undefined) return defaultConfig();
-    const parsed = configSchema.safeParse(stored);
+    const normalized = stripLegacyThreadMode(stored);
+    const parsed = configSchema.safeParse(normalized);
     if (!parsed.success) {
       bb.log.warn("stored Thin Factory config is invalid; using defaults");
       return defaultConfig();

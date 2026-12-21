@@ -3,15 +3,21 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   DEFAULT_TASK_TYPE,
+  DEFAULT_THREAD_MODE,
+  DEFAULT_TRIGGER_ENVIRONMENT,
   PERMISSION_MODES,
   TASK_STATUSES,
   TASK_TYPES,
+  THREAD_MODES,
+  TRIGGER_ENVIRONMENTS,
   isDefaultsReady,
 } from "../shared/model";
 
 const taskStatusSchema = z.enum(TASK_STATUSES);
 const taskTypeSchema = z.enum(TASK_TYPES);
 const permissionModeSchema = z.enum(PERMISSION_MODES);
+const threadModeSchema = z.enum(THREAD_MODES);
+const triggerEnvironmentSchema = z.enum(TRIGGER_ENVIRONMENTS);
 const promptSkillOriginSchema = z.enum(["builtin", "project", "user"]);
 const skillOriginSchema = z.enum(["project", "user"]);
 
@@ -86,6 +92,8 @@ const triggerSchema = z
     id: z.string().min(1).max(200),
     name: z.string().max(120),
     taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
+    environment: triggerEnvironmentSchema.default(DEFAULT_TRIGGER_ENVIRONMENT),
+    mode: threadModeSchema.default(DEFAULT_THREAD_MODE),
     prompt: promptDraftSchema,
     firstEntryOnly: z.boolean().default(true),
   })

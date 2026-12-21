@@ -48,6 +48,8 @@ async function setup(
     bbProjects?: FakeBbProject[];
     projects?: TasksProject[];
     tasks?: TasksTask[];
+    planProviders?: string[];
+    planSessionProviders?: string[];
   } = {},
 ) {
   const bbProjects = options.bbProjects ? [...options.bbProjects] : [makeBbProject()];
@@ -64,12 +66,68 @@ async function setup(
     failListProjects: null,
     failListAll: null,
   };
+  const planProviders = new Set(options.planProviders ?? ["codex"]);
+  const planSessionProviders = new Set(options.planSessionProviders ?? []);
 
   const host = createFakePluginHost({
     pluginId: "thin-factory",
     sdk: {
       projects: {
         list: async () => bbProjects,
+      },
+      providers: {
+        list: async () => [
+          {
+            id: "codex",
+            composerActions: planProviders.has("codex")
+              ? [
+                  {
+                    kind: "plan",
+                    command: { trigger: "/", name: "plan", trailingText: " " },
+                  },
+                ]
+              : [],
+          },
+          {
+            id: "opencode",
+            composerActions: planProviders.has("opencode")
+              ? [
+                  {
+                    kind: "plan",
+                    command: { trigger: "/", name: "plan", trailingText: " " },
+                  },
+                ]
+              : [],
+          },
+        ],
+        models: async (args) => {
+          const providerId = String(args?.providerId ?? "");
+          const model = String(args?.selectedModel ?? "gpt-5");
+          return {
+            models: [
+              {
+                id: model,
+                model,
+                sessionOptions: planSessionProviders.has(providerId)
+                  ? [
+                      {
+                        id: "mode",
+                        label: "Session Mode",
+                        category: "mode",
+                        type: "select",
+                        value: "build",
+                        values: [
+                          { id: "build", label: "build" },
+                          { id: "plan", label: "plan" },
+                        ],
+                      },
+                    ]
+                  : [],
+              },
+            ],
+            selectedOnlyModels: [],
+          };
+        },
       },
       plugins: {
         callRpc: async (args) => {
@@ -199,7 +257,13 @@ function makeTodoTriggersConfig() {
     triggers: {
       todo: [
         makeTrigger({ id: "s1", name: "Plan it" }),
-        makeTrigger({ id: "s2", name: "Build it", prompt: { text: "Build it", mentions: [] } }),
+        makeTrigger({
+          id: "s2",
+          name: "Build it",
+          environment: "project-checkout",
+          mode: "build",
+          prompt: { text: "Build it", mentions: [] },
+        }),
       ],
     },
   });
@@ -277,7 +341,14 @@ describe("reconcile", () => {
       it("spawns threads with the configured defaults", () => {
         expect(ctx.spawnCalls[0]).toMatchObject({
           projectId: "proj_1",
-          environment: { type: "project-default" },
+          environment: {
+            type: "host",
+            hostId: "host_1",
+            workspace: {
+              type: "managed-worktree",
+              baseBranch: { kind: "default" },
+            },
+          },
           providerId: "codex",
           model: "gpt-5",
           reasoningLevel: "high",
@@ -296,11 +367,26 @@ describe("reconcile", () => {
         expect(input).toHaveLength(1);
         expect(input[0]).toEqual({
           type: "text",
-          text: expect.stringContaining("/plan-the-work do the work\n\nTask TFT-2 — New work"),
+          text: expect.stringContaining(
+            "/plan /plan-the-work do the work\n\nTask TFT-2 — New work",
+          ),
           mentions: [
             {
               start: 0,
-              end: "/plan-the-work".length,
+              end: "/plan".length,
+              resource: {
+                kind: "command",
+                source: "command",
+                trigger: "/",
+                name: "plan",
+                origin: "builtin",
+                label: "plan",
+                argumentHint: null,
+              },
+            },
+            {
+              start: "/plan ".length,
+              end: "/plan ".length + "/plan-the-work".length,
               resource: {
                 kind: "command",
                 source: "skill",
@@ -312,6 +398,31 @@ describe("reconcile", () => {
               },
             },
           ],
+        });
+      });
+
+      it("sends a build-mode trigger without the plan command", () => {
+        const input = ctx.spawnCalls[1]!.input as Array<{
+          type: string;
+          text: string;
+          mentions: Array<Record<string, unknown>>;
+        }>;
+        expect(input).toHaveLength(1);
+        expect(input[0]).toMatchObject({
+          type: "text",
+          text: expect.stringContaining("Build it\n\nTask TFT-2 — New work"),
+          mentions: [],
+        });
+        expect(input[0]!.text.startsWith("/plan")).toBe(false);
+      });
+
+      it("uses each trigger's own environment", () => {
+        expect(ctx.spawnCalls[1]).toMatchObject({
+          environment: {
+            type: "host",
+            hostId: "host_1",
+            workspace: { type: "unmanaged", path: null },
+          },
         });
       });
 
@@ -351,6 +462,153 @@ describe("reconcile", () => {
           ).length,
         ).toBeGreaterThan(0);
       });
+    });
+  });
+
+  describe("when a plan trigger uses a provider with a plan session option", () => {
+    let ctx: CoreTestContext;
+    let third: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          defaults: { providerId: "opencode" },
+          triggers: { todo: [makeTrigger({ id: "s1", name: "Plan it" })] },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+        planProviders: [],
+        planSessionProviders: ["opencode"],
+      });
+      await ctx.core.reconcile();
+      ctx.pushTask(
+        makeTask({
+          id: "t2",
+          number: 2,
+          key: "TFT-2",
+          title: "New work",
+          description: "Do it",
+          status: "todo",
+          position: 2,
+        }),
+      );
+      third = await ctx.core.reconcile();
+    });
+
+    it("starts the thread with the plan session option", () => {
+      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        sessionOptions: { mode: "plan" },
+      });
+    });
+
+    it("keeps the prompt as a regular message", () => {
+      const input = ctx.spawnCalls[0]!.input as Array<{
+        text: string;
+        mentions: Array<Record<string, unknown>>;
+      }>;
+      expect(input[0]!.text.startsWith("/plan ")).toBe(false);
+      expect(input[0]!.mentions).toHaveLength(1);
+    });
+  });
+
+  describe("when opencode's model catalog omits plan session options", () => {
+    let ctx: CoreTestContext;
+    let third: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          defaults: { providerId: "acp-opencode" },
+          triggers: { todo: [makeTrigger({ id: "s1", name: "Plan it" })] },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+        planProviders: [],
+        planSessionProviders: [],
+      });
+      await ctx.core.reconcile();
+      ctx.pushTask(
+        makeTask({
+          id: "t2",
+          number: 2,
+          key: "TFT-2",
+          title: "New work",
+          description: "Do it",
+          status: "todo",
+          position: 2,
+        }),
+      );
+      third = await ctx.core.reconcile();
+    });
+
+    it("still launches opencode in plan mode", () => {
+      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        sessionOptions: { mode: "plan" },
+      });
+    });
+  });
+
+  describe("when a plan trigger uses a provider without plan mode", () => {
+    let ctx: CoreTestContext;
+    let third: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          defaults: { providerId: "pi" },
+          triggers: { todo: [makeTrigger({ id: "s1", name: "Plan it" })] },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+        planProviders: [],
+      });
+      await ctx.core.reconcile();
+      ctx.pushTask(
+        makeTask({
+          id: "t2",
+          number: 2,
+          key: "TFT-2",
+          title: "New work",
+          description: "Do it",
+          status: "todo",
+          position: 2,
+        }),
+      );
+      third = await ctx.core.reconcile();
+    });
+
+    it("starts the thread in build mode", () => {
+      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      const input = ctx.spawnCalls[0]!.input as Array<{
+        text: string;
+        mentions: Array<Record<string, unknown>>;
+      }>;
+      expect(input[0]!.text.startsWith("/plan ")).toBe(false);
+      expect(input[0]!.mentions).toEqual([
+        {
+          start: 0,
+          end: "/plan-the-work".length,
+          resource: {
+            kind: "command",
+            source: "skill",
+            trigger: "/",
+            name: "plan-the-work",
+            origin: "project",
+            label: "plan-the-work",
+            argumentHint: null,
+          },
+        },
+      ]);
+    });
+
+    it("logs the fallback", () => {
+      expect(
+        ctx.host.harness.inspection.logEntries.some(
+          (entry) =>
+            entry.level === "warn" &&
+            entry.message.includes("has no plan mode") &&
+            entry.message.includes("build mode"),
+        ),
+      ).toBe(true);
     });
   });
 
@@ -1492,6 +1750,60 @@ describe("config", () => {
       it("defaults the trigger task type to task", () => {
         expect(loaded.triggers.todo[0]).toMatchObject({ id: "s1", taskType: "task" });
       });
+    });
+  });
+
+  describe("loading configs stored before thread environment", () => {
+    let ctx: CoreTestContext;
+    let loaded: ThinFactoryConfig;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      const legacy = JSON.parse(
+        JSON.stringify(
+          makeConfig({
+            triggers: { todo: [makeTrigger({ id: "s1" })] },
+          }),
+        ),
+      ) as { triggers: { todo: Array<{ environment?: string }> } };
+      delete legacy.triggers.todo[0]!.environment;
+      await ctx.host.bb.storage.kv.set("config", legacy);
+      loaded = await ctx.core.getConfig();
+    });
+
+    it("defaults the trigger environment to worktree", () => {
+      expect(loaded.triggers.todo[0]!.environment).toBe("worktree");
+    });
+  });
+
+  describe("loading configs stored before per-trigger thread mode", () => {
+    let ctx: CoreTestContext;
+    let loaded: ThinFactoryConfig;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      const legacy = JSON.parse(
+        JSON.stringify(
+          makeConfig({
+            triggers: { todo: [makeTrigger({ id: "s1" })] },
+          }),
+        ),
+      ) as {
+        defaults: { mode?: string };
+        triggers: { todo: Array<{ mode?: string }> };
+      };
+      legacy.defaults.mode = "build";
+      delete legacy.triggers.todo[0]!.mode;
+      await ctx.host.bb.storage.kv.set("config", legacy);
+      loaded = await ctx.core.getConfig();
+    });
+
+    it("defaults the trigger thread mode to plan", () => {
+      expect(loaded.triggers.todo[0]!.mode).toBe("plan");
+    });
+
+    it("drops the legacy global thread mode", () => {
+      expect("mode" in loaded.defaults).toBe(false);
     });
   });
 

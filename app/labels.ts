@@ -1,4 +1,9 @@
-import type { TaskStatus, TaskType } from "../shared/model";
+import type {
+  TaskStatus,
+  TaskType,
+  ThreadMode,
+  TriggerEnvironment,
+} from "../shared/model";
 
 export const STATUS_LABELS: Record<TaskStatus, string> = {
   backlog: "Backlog",
@@ -21,4 +26,14 @@ export const TASK_TYPE_COLORS: Record<TaskType, string> = {
   bug: "#ef4444",
   pr_review: "#a855f7",
   research: "#f59e0b",
+};
+
+export const THREAD_MODE_LABELS: Record<ThreadMode, string> = {
+  build: "Build",
+  plan: "Plan",
+};
+
+export const TRIGGER_ENVIRONMENT_LABELS: Record<TriggerEnvironment, string> = {
+  "project-checkout": "Project checkout",
+  worktree: "Worktree",
 };
