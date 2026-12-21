@@ -1,3 +1,4 @@
+import { UrlLink } from "@get-bb/plugin-sdk/app";
 import {
   TASK_STATUSES,
   type BoardTask,
@@ -15,6 +16,10 @@ interface TaskCardProps {
   onOpenThread: (threadId: string) => void;
 }
 
+function taskInTasksHref(taskKey: string): string {
+  return `/plugins/tasks/tasks/task/${encodeURIComponent(taskKey)}`;
+}
+
 export function TaskCard({
   task,
   movingDisabled,
@@ -24,7 +29,36 @@ export function TaskCard({
   return (
     <article className="space-y-1.5 rounded-md border border-border p-2">
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="shrink-0 font-mono text-xs text-muted-foreground">{task.key}</span>
+        <UrlLink
+          href={taskInTasksHref(task.key)}
+          aria-label={`Open ${task.key} in Tasks`}
+          title="Open in Tasks"
+          className="shrink-0 rounded-sm font-mono text-xs text-muted-foreground underline-offset-2 transition-colors hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          onClick={(event) => {
+            if (
+              event.defaultPrevented ||
+              event.button !== 0 ||
+              event.metaKey ||
+              event.ctrlKey ||
+              event.altKey ||
+              event.shiftKey ||
+              event.currentTarget.hasAttribute("target")
+            ) {
+              return;
+            }
+            event.preventDefault();
+            event.currentTarget.dispatchEvent(
+              new MouseEvent("click", {
+                bubbles: true,
+                cancelable: true,
+                button: 0,
+                ctrlKey: true,
+              }),
+            );
+          }}
+        >
+          {task.key}
+        </UrlLink>
         <TaskTypeBadge taskType={task.taskType} />
         <span className="min-w-0 break-words text-sm font-medium">{task.title}</span>
       </div>
