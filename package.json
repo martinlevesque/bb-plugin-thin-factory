@@ -1,6 +1,25 @@
 {
   "name": "bb-plugin-thin-factory",
   "version": "0.1.0",
+  "description": "Turn tasks into agent runs with status-based triggers, reusable prompts, and a Kanban board that keeps every worker thread in view.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/martinlevesque/bb-plugin-thin-factory.git"
+  },
+  "homepage": "https://github.com/martinlevesque/bb-plugin-thin-factory#readme",
+  "bugs": {
+    "url": "https://github.com/martinlevesque/bb-plugin-thin-factory/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "tasks",
+    "kanban",
+    "agent-automation",
+    "coding-agents",
+    "prompts",
+    "worktrees"
+  ],
   "type": "module",
   "engines": {
     "bb": ">=0.52",
@@ -8,7 +27,7 @@
   },
   "bb": {
     "name": "Thin Factory",
-    "description": "A minimalist, productive software factory for BB.",
+    "description": "Turn tasks into agent runs with status-based triggers, reusable prompts, and a Kanban board that keeps every worker thread in view.",
     "branding": {
       "icon": "./assets/robot-factory.svg",
       "experimental_icons": {
@@ -18,10 +37,22 @@
     "server": "./server.ts",
     "app": "./app.tsx"
   },
+  "bbMarketplace": {
+    "category": "tasks-and-workflows",
+    "secondaryCategories": [
+      "agents-and-providers"
+    ],
+    "screenshots": [
+      "./screenshots/board.jpg",
+      "./screenshots/settings.jpg"
+    ]
+  },
   "scripts": {
+    "build": "bb plugin build",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
