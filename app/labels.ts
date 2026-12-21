@@ -15,17 +15,21 @@ export const STATUS_LABELS: Record<TaskStatus, string> = {
 };
 
 export const TASK_TYPE_LABELS: Record<TaskType, string> = {
+  documentation: "Documentation",
   task: "Task",
   bug: "Bug",
   pr_review: "PR Review",
   research: "Research",
+  investigation: "Investigation",
 };
 
 export const TASK_TYPE_COLORS: Record<TaskType, string> = {
+  documentation: "#22c55e",
   task: "#3b82f6",
   bug: "#ef4444",
   pr_review: "#a855f7",
   research: "#f59e0b",
+  investigation: "#14b8a6",
 };
 
 export const THREAD_MODE_LABELS: Record<ThreadMode, string> = {

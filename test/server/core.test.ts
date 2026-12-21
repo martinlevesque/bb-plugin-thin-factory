@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
 import {
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   TASK_STATUSES,
+  type PromptDraft,
   type SkillOption,
   type TaskStatus,
   type ThinFactoryConfig,
@@ -26,7 +26,18 @@ type Core = ReturnType<typeof createCore>;
 type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
 type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
 type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
+type RenameTaskResult = Awaited<ReturnType<Core["renameTask"]>>;
 type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
+
+const DUPLICATE_LINK_ERROR =
+  "This BB project has multiple linked Tasks projects: Darkknight (DAR), Default (DEF). Unlink all but one in Tasks.";
+
+function makeDuplicateLinkedProjects(): TasksProject[] {
+  return [
+    makeProject({ name: "Darkknight", prefix: "DAR" }),
+    makeProject({ id: "tp_2", name: "Default", prefix: "DEF" }),
+  ];
+}
 
 let hosts: FakePluginHost[] = [];
 
@@ -56,6 +67,7 @@ async function setup(
   const projects = options.projects ? [...options.projects] : [makeProject()];
   let taskList = options.tasks ? [...options.tasks] : [];
   const attachCalls: Array<{ taskId: string; threadId: string }> = [];
+  const createProjectInputs: Array<Record<string, unknown>> = [];
   const createInputs: Array<Record<string, unknown>> = [];
   const updateInputs: Array<Record<string, unknown>> = [];
   const spawnCalls: Array<Record<string, unknown>> = [];
@@ -137,6 +149,19 @@ async function setup(
             if (control.failListProjects !== null) throw control.failListProjects;
             return { projects };
           }
+          if (args.method === "createProject") {
+            createProjectInputs.push(input);
+            const project = makeProject({
+              id: `tp_auto_${createProjectInputs.length}`,
+              name: String(input.name),
+              prefix: String(input.prefix),
+              color: String(input.color),
+              folderId: input.folderId as string | null,
+              linkedBbProjectId: input.linkedBbProjectId as string | null,
+            });
+            projects.push(project);
+            return { project };
+          }
           if (args.method === "listAllTasks") {
             if (control.failListAll !== null) throw control.failListAll;
             const projectId = input.projectId;
@@ -188,7 +213,8 @@ async function setup(
             }
             const updated: TasksTask = {
               ...existing,
-              status: input.status as TaskStatus,
+              ...(input.title === undefined ? {} : { title: String(input.title) }),
+              ...(input.status === undefined ? {} : { status: input.status as TaskStatus }),
               updatedAt: "2026-01-02T00:00:00.000Z",
             };
             taskList = taskList.map((task) => (task.id === updated.id ? updated : task));
@@ -225,6 +251,7 @@ async function setup(
     control,
     projects,
     attachCalls,
+    createProjectInputs,
     createInputs,
     updateInputs,
     spawnCalls,
@@ -267,6 +294,38 @@ function makeTodoTriggersConfig() {
       ],
     },
   });
+}
+
+function makeMentionedQuickAddPrompt(): PromptDraft {
+  const text = "Fix checkout\nRead /review and @thread:thr_source";
+  return {
+    text,
+    mentions: [
+      {
+        start: text.indexOf("/review"),
+        end: text.indexOf("/review") + "/review".length,
+        resource: {
+          kind: "command",
+          source: "skill",
+          trigger: "/",
+          name: "review",
+          origin: "user",
+          label: "review",
+          argumentHint: null,
+        },
+      },
+      {
+        start: text.indexOf("@thread:thr_source"),
+        end: text.indexOf("@thread:thr_source") + "@thread:thr_source".length,
+        resource: {
+          kind: "thread",
+          threadId: "thr_source",
+          projectId: "proj_1",
+          label: "Source thread",
+        },
+      },
+    ],
+  };
 }
 
 describe("reconcile", () => {
@@ -715,6 +774,32 @@ describe("reconcile", () => {
     });
   });
 
+  describe("with multiple Tasks projects linked to the BB project", () => {
+    let ctx: CoreTestContext;
+    let result: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: { in_progress: [makeTrigger({ id: "s_ip" })] },
+        }),
+        projects: makeDuplicateLinkedProjects(),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+      ctx.setTaskStatus("t1", "in_progress");
+      result = await ctx.core.reconcile();
+    });
+
+    it("does not start automatic runs", () => {
+      expect(result.runs).toEqual([]);
+    });
+
+    it("does not spawn threads", () => {
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+  });
+
   describe("first-entry-only triggers", () => {
     let ctx: CoreTestContext;
 
@@ -971,6 +1056,83 @@ describe("quickAdd", () => {
     });
   });
 
+  describe("prompt mentions", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({ config: makeTodoTriggersConfig() });
+      await ctx.core.reconcile();
+    });
+
+    describe("when quick-add starts a trigger immediately", () => {
+      beforeEach(async () => {
+        await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: makeMentionedQuickAddPrompt(),
+          status: "todo",
+          triggerIds: ["s2"],
+        });
+      });
+
+      it("stores the prompt text as the task description", () => {
+        expect(ctx.createInputs[0]).toMatchObject({
+          description: makeMentionedQuickAddPrompt().text,
+        });
+      });
+
+      it("offsets skill and thread mentions into the task context", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{
+          text: string;
+          mentions: Array<{
+            start: number;
+            end: number;
+            resource: Record<string, unknown>;
+          }>;
+        }>;
+        const body = input[0]!;
+        const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+        const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+
+        expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+        expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
+        expect(thread.resource).toEqual({
+          kind: "thread",
+          threadId: "thr_source",
+          projectId: "proj_1",
+          label: "Source thread",
+        });
+      });
+    });
+
+    describe("when a later status transition starts a trigger", () => {
+      let taskId: string;
+
+      beforeEach(async () => {
+        const created = await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: makeMentionedQuickAddPrompt(),
+          status: "backlog",
+          triggerIds: [],
+        });
+        taskId = created.task.id;
+        await ctx.core.moveTask({ taskId, status: "todo" });
+      });
+
+      it("reuses the stored task mentions", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{
+          text: string;
+          mentions: Array<{ start: number; end: number; resource: Record<string, unknown> }>;
+        }>;
+        const body = input[0]!;
+        const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+        const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+
+        expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+        expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
+      });
+    });
+  });
+
   describe("task types", () => {
     let ctx: CoreTestContext;
 
@@ -1169,13 +1331,13 @@ describe("quickAdd", () => {
       });
     });
 
-    describe("with a disabled status", () => {
+    describe("with a disabled status on an unlinked BB project", () => {
       let error: Error | null;
 
       beforeEach(async () => {
         error = await captureError(
           ctx.core.quickAdd({
-            projectId: "proj_1",
+            projectId: "proj_2",
             prompt: "Do work",
             status: "canceled",
             triggerIds: [],
@@ -1185,6 +1347,10 @@ describe("quickAdd", () => {
 
       it("rejects the disabled status", () => {
         expect(error?.message).toContain("not enabled");
+      });
+
+      it("does not create a Tasks project", () => {
+        expect(ctx.createProjectInputs).toHaveLength(0);
       });
 
       it("does not create a task", () => {
@@ -1214,45 +1380,112 @@ describe("quickAdd", () => {
         expect(ctx.createInputs).toHaveLength(0);
       });
     });
-
-    describe("with a BB project that has no linked Tasks project", () => {
-      let error: Error | null;
-
-      beforeEach(async () => {
-        error = await captureError(
-          ctx.core.quickAdd({
-            projectId: "proj_2",
-            prompt: "Do work",
-            status: "todo",
-            triggerIds: ["s1"],
-          }),
-        );
-      });
-
-      it("rejects the unlinked project", () => {
-        expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
-      });
-
-      it("does not create a task", () => {
-        expect(ctx.createInputs).toHaveLength(0);
-      });
-    });
   });
 
-  describe("BB projects without a linked Tasks project", () => {
+  describe("with a BB project that has no linked Tasks project", () => {
     let ctx: CoreTestContext;
-    let error: Error | null;
+    let created: QuickAddResult;
 
     beforeEach(async () => {
       ctx = await setup({
+        config: makeConfig({
+          triggers: { todo: [makeTrigger({ id: "s1" })] },
+        }),
         bbProjects: [
           makeBbProject(),
           makeBbProject({ id: "proj_2", name: "Unlinked" }),
         ],
       });
+      created = await ctx.core.quickAdd({
+        projectId: "proj_2",
+        prompt: "Write docs",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+    });
+
+    it("creates and links a Tasks project", () => {
+      expect(ctx.createProjectInputs).toEqual([
+        {
+          name: "Unlinked",
+          prefix: "UNL",
+          color: "slateblue",
+          folderId: null,
+          linkedBbProjectId: "proj_2",
+        },
+      ]);
+    });
+
+    it("creates the task in the new Tasks project", () => {
+      expect(ctx.createInputs).toEqual([
+        {
+          projectId: "tp_auto_1",
+          title: "Write docs",
+          description: "Write docs",
+          status: "todo",
+        },
+      ]);
+      expect(created.task.key).toBe("UNL-1");
+    });
+
+    it("starts the selected trigger in the BB project", () => {
+      expect(created.runs.map((run) => run.triggerId)).toEqual(["s1"]);
+      expect(ctx.spawnCalls[0]).toMatchObject({ projectId: "proj_2" });
+    });
+
+    describe("when loading the board", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        board = await ctx.core.getBoard({ projectId: "proj_2" });
+      });
+
+      it("uses the newly linked Tasks project", () => {
+        expect(board.projects.find((project) => project.id === "proj_2")).toMatchObject({
+          prefix: "UNL",
+          tasksProjectId: "tp_auto_1",
+        });
+        expect(board.tasks.map((task) => task.id)).toEqual([created.task.id]);
+      });
+    });
+  });
+
+  describe("with an unlinked BB project whose derived prefix is already used", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject(),
+          makeBbProject({ id: "proj_2", name: "Thin Factory Tracker" }),
+        ],
+      });
+      await ctx.core.quickAdd({
+        projectId: "proj_2",
+        prompt: "Write docs",
+        status: "backlog",
+        triggerIds: [],
+      });
+    });
+
+    it("allocates a unique prefix", () => {
+      expect(ctx.createProjectInputs[0]).toMatchObject({
+        name: "Thin Factory Tracker",
+        prefix: "TFT2",
+        linkedBbProjectId: "proj_2",
+      });
+    });
+  });
+
+  describe("with multiple Tasks projects linked to the BB project", () => {
+    let ctx: CoreTestContext;
+    let error: Error | null;
+
+    beforeEach(async () => {
+      ctx = await setup({ projects: makeDuplicateLinkedProjects() });
       error = await captureError(
         ctx.core.quickAdd({
-          projectId: "proj_2",
+          projectId: "proj_1",
           prompt: "Write docs",
           status: "backlog",
           triggerIds: [],
@@ -1260,15 +1493,15 @@ describe("quickAdd", () => {
       );
     });
 
-    it("rejects the request", () => {
-      expect(error?.message).toBe(NO_LINKED_TASKS_PROJECT_MESSAGE);
+    it("rejects the ambiguous mapping", () => {
+      expect(error?.message).toBe(DUPLICATE_LINK_ERROR);
     });
 
     it("does not create a task", () => {
       expect(ctx.createInputs).toHaveLength(0);
     });
 
-    it("starts no runs or threads", () => {
+    it("starts no threads", () => {
       expect(ctx.spawnCalls).toHaveLength(0);
     });
   });
@@ -1492,6 +1725,32 @@ describe("moveTask", () => {
     });
   });
 
+  describe("with multiple Tasks projects linked to the BB project", () => {
+    let ctx: CoreTestContext;
+    let moved: MoveTaskResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: { in_progress: [makeTrigger({ id: "s_ip" })] },
+        }),
+        projects: makeDuplicateLinkedProjects(),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+      moved = await ctx.core.moveTask({ taskId: "t1", status: "in_progress" });
+    });
+
+    it("updates the task status", () => {
+      expect(moved.task.status).toBe("in_progress");
+    });
+
+    it("does not start automatic runs", () => {
+      expect(moved.runs).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+  });
+
   describe("task type filtering", () => {
     let ctx: CoreTestContext;
 
@@ -1647,6 +1906,146 @@ describe("moveTask", () => {
         expect(ctx.spawnCalls).toHaveLength(3);
       });
     });
+  });
+});
+
+describe("renameTask", () => {
+  let ctx: CoreTestContext;
+
+  beforeEach(async () => {
+    ctx = await setup({
+      config: makeConfig({
+        triggers: { todo: [makeTrigger({ id: "s_todo" })] },
+      }),
+      tasks: [
+        makeTask({
+          id: "t1",
+          title: "Before",
+          description: "Keep these details",
+          status: "todo",
+        }),
+      ],
+    });
+    await ctx.core.reconcile();
+  });
+
+  describe("when renaming an existing task", () => {
+    let renamed: RenameTaskResult;
+    let signalsBeforeRename: number;
+
+    beforeEach(async () => {
+      signalsBeforeRename = ctx.host.harness.inspection.realtimeSignals.length;
+      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  After  " });
+    });
+
+    it("updates only the title through Tasks", () => {
+      expect(ctx.updateInputs).toEqual([
+        { taskId: "t1", title: "After", authorName: "Thin Factory" },
+      ]);
+    });
+
+    it("returns the updated task summary", () => {
+      expect(renamed).toEqual({
+        id: "t1",
+        key: "TFT-1",
+        title: "After",
+        status: "todo",
+        taskType: "task",
+      });
+    });
+
+    it("preserves the description and status", () => {
+      expect(ctx.tasks.find((task) => task.id === "t1")).toMatchObject({
+        title: "After",
+        description: "Keep these details",
+        status: "todo",
+      });
+    });
+
+    it("does not start status triggers", () => {
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    it("publishes a board update", () => {
+      const signals = ctx.host.harness.inspection.realtimeSignals.slice(signalsBeforeRename);
+      expect(signals).toContainEqual({
+        channel: "board-changed",
+        payload: { projectId: "tp_1" },
+      });
+    });
+
+    describe("on the next reconcile", () => {
+      let reconciled: ReconcileResult;
+
+      beforeEach(async () => {
+        reconciled = await ctx.core.reconcile();
+      });
+
+      it("does not report a status transition", () => {
+        expect(reconciled.transitions).toBe(0);
+      });
+
+      it("does not start triggers", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+  });
+
+  describe("when the task has a stored type", () => {
+    let renamed: RenameTaskResult;
+
+    beforeEach(async () => {
+      const created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Crash",
+        status: "backlog",
+        taskType: "bug",
+        triggerIds: [],
+      });
+      renamed = await ctx.core.renameTask({ taskId: created.task.id, title: "Crash on logout" });
+    });
+
+    it("preserves the task type", () => {
+      expect(renamed.taskType).toBe("bug");
+    });
+  });
+
+  describe("when the trimmed title is unchanged", () => {
+    let renamed: RenameTaskResult;
+
+    beforeEach(async () => {
+      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  Before  " });
+    });
+
+    it("returns the current task", () => {
+      expect(renamed.title).toBe("Before");
+    });
+
+    it("does not update the task", () => {
+      expect(ctx.updateInputs).toHaveLength(0);
+    });
+  });
+
+  describe("with a blank title", () => {
+    let error: Error | null;
+
+    beforeEach(async () => {
+      error = await captureError(ctx.core.renameTask({ taskId: "t1", title: "   " }));
+    });
+
+    it("rejects the rename", () => {
+      expect(error?.message).toBe("Task title cannot be empty.");
+    });
+
+    it("does not update the task", () => {
+      expect(ctx.updateInputs).toHaveLength(0);
+    });
+  });
+
+  it("rejects an unknown task", async () => {
+    await expect(ctx.core.renameTask({ taskId: "missing", title: "After" })).rejects.toThrow(
+      "Task not found",
+    );
   });
 });
 
@@ -2056,6 +2455,7 @@ describe("getBoard", () => {
           name: "Payments",
           prefix: "TFT",
           tasksProjectId: "tp_1",
+          conflictingTasksProjects: [],
         });
       });
 
@@ -2115,6 +2515,7 @@ describe("getBoard", () => {
           name: "Unlinked",
           prefix: null,
           tasksProjectId: null,
+          conflictingTasksProjects: [],
         });
       });
 
@@ -2133,6 +2534,64 @@ describe("getBoard", () => {
       it("rejects the request", () => {
         expect(error?.message).toContain("Project not found");
       });
+    });
+  });
+
+  describe("with multiple Tasks projects linked to one BB project", () => {
+    let ctx: CoreTestContext;
+    let board: BoardResult;
+    let otherBoard: BoardResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        bbProjects: [
+          makeBbProject(),
+          makeBbProject({ id: "proj_2", name: "Other" }),
+        ],
+        projects: [
+          ...makeDuplicateLinkedProjects(),
+          makeProject({
+            id: "tp_3",
+            name: "Other",
+            prefix: "OTH",
+            linkedBbProjectId: "proj_2",
+          }),
+        ],
+        tasks: [
+          makeTask({ id: "t1" }),
+          makeTask({ id: "t3", projectId: "tp_3", key: "OTH-1" }),
+        ],
+      });
+      board = await ctx.core.getBoard({ projectId: "proj_1" });
+      otherBoard = await ctx.core.getBoard({ projectId: "proj_2" });
+    });
+
+    it("reports the conflicting trackers without selecting one", () => {
+      expect(board.projects.find((project) => project.id === "proj_1")).toEqual({
+        id: "proj_1",
+        name: "Thin Tracker",
+        prefix: null,
+        tasksProjectId: null,
+        conflictingTasksProjects: ["Darkknight (DAR)", "Default (DEF)"],
+      });
+    });
+
+    it("returns no tasks for the ambiguous project", () => {
+      expect(board.tasks).toEqual([]);
+    });
+
+    it("keeps the uniquely linked project usable", () => {
+      expect(otherBoard.projects.find((project) => project.id === "proj_2")).toEqual({
+        id: "proj_2",
+        name: "Other",
+        prefix: "OTH",
+        tasksProjectId: "tp_3",
+        conflictingTasksProjects: [],
+      });
+    });
+
+    it("returns tasks for the uniquely linked project", () => {
+      expect(otherBoard.tasks.map((task) => task.id)).toEqual(["t3"]);
     });
   });
 

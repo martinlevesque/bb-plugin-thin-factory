@@ -63,6 +63,7 @@ describe("thin-factory plugin", () => {
           "board_get",
           "quick_add",
           "move_task",
+          "rename_task",
         ]),
       );
     });
@@ -103,8 +104,10 @@ describe("thin-factory plugin", () => {
           context: { projectId: null },
           rpc: {
             config_get: () => ({ config: defaultConfig() }),
+            skills_list: () => ({ skills: [] }),
             board_get: () => ({ projects: [], selectedProjectId: null, tasks: [] }),
           },
+          sdk: { threads: { list: async () => [] } },
         },
       );
       slot = renderedSlot;

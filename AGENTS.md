@@ -8,3 +8,7 @@
 - Keep tests independent; each test should start from a fresh setup and not depend on test order or shared mutable state.
 - Use descriptive test names that state the expected behavior.
 - Run `npm test` and `npm run typecheck` after test changes.
+
+# Development completion
+
+- At the end of development, when the changes are ready for use, run `bb plugin reload thin-factory` and confirm that the plugin and its services are running.

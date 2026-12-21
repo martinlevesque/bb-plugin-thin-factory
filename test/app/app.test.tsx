@@ -37,12 +37,13 @@ beforeAll(async () => {
 afterEach(() => {
   for (const slot of slots) slot.lifecycle.unmount();
   slots = [];
+  window.localStorage.clear();
 });
 
 function mountNav(
   rpc: TestRpc,
   contextProjectId: string | null = "proj_ctx",
-  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads">> = {},
+  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads" | "sdk">> = {},
 ) {
   const slot = renderSlot(
     app.navPanels[0]!,
@@ -51,6 +52,7 @@ function mountNav(
       context: { projectId: contextProjectId },
       experimental_rpcContract: rpcContract,
       rpc,
+      sdk: { threads: { list: async () => [] } },
       ...options,
     },
   );
@@ -93,6 +95,10 @@ function makeThreadState(
   };
 }
 
+function makeThreadListItem(id: string, title: string, projectId = "proj_1") {
+  return { id, title, titleFallback: null, projectId } as never;
+}
+
 function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
   return {
     config_get: () => ({ config: makeConfig() }),
@@ -118,6 +124,15 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
       },
       runs: [],
     }),
+    rename_task: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: input.title,
+        status: "todo",
+        taskType: "task",
+      },
+    }),
     config_set: (input) => ({ config: configSchema.parse(input.config) }),
     ...overrides,
   };
@@ -131,6 +146,7 @@ function mountBoard(options: {
   rpc?: Partial<TestRpc>;
   contextProjectId?: string | null;
   threads?: NonNullable<RenderSlotOptions<typeof rpcContract>["threads"]>;
+  sdk?: NonNullable<RenderSlotOptions<typeof rpcContract>["sdk"]>;
 } = {}): RenderedSlot {
   const config = options.config ?? makeConfig();
   const projects = options.projects ?? [makeBoardProject()];
@@ -151,7 +167,10 @@ function mountBoard(options: {
       ...options.rpc,
     }),
     options.contextProjectId ?? "proj_ctx",
-    options.threads === undefined ? {} : { threads: options.threads },
+    {
+      ...(options.threads === undefined ? {} : { threads: options.threads }),
+      ...(options.sdk === undefined ? {} : { sdk: options.sdk }),
+    },
   );
 }
 
@@ -281,6 +300,13 @@ describe("Thin Factory page", () => {
           prefix: null,
           tasksProjectId: null,
         }),
+        makeBoardProject({
+          id: "proj_conflict",
+          name: "Conflicted",
+          prefix: null,
+          tasksProjectId: null,
+          conflictingTasksProjects: ["Darkknight (DAR)", "Default (DEF)"],
+        }),
       ];
 
       let slot: RenderedSlot;
@@ -374,7 +400,7 @@ describe("Thin Factory page", () => {
           it("sends the prompt, selected status, and checked triggers", () => {
             expect(quickAddCalls[0]).toEqual({
               projectId: "proj_ctx",
-              prompt: "Fix checkout\nDetails here",
+              prompt: { text: "Fix checkout\nDetails here", mentions: [] },
               status: "todo",
               taskType: "task",
               triggerIds: ["plan"],
@@ -401,30 +427,305 @@ describe("Thin Factory page", () => {
         beforeEach(async () => {
           fireEvent.change(statusSelect, { target: { value: "todo" } });
           fireEvent.change(projectSelect, { target: { value: "proj_other" } });
-          await slot.findByText(/This BB project has no linked Tasks project/);
           await waitFor(() => expect(projectSelect.value).toBe("proj_other"));
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Fix checkout" },
+          });
         });
 
-        it("shows the unlinked project hint", () => {
+        it("enables triggers for the unlinked project", () => {
+          const planCheckbox = slot.getByRole("checkbox", {
+            name: "Plan the work",
+          }) as HTMLInputElement;
+          expect(planCheckbox.disabled).toBe(false);
+        });
+
+        it("enables task creation for the unlinked project", () => {
+          const createButton = slot.getByRole("button", {
+            name: "Create task",
+          }) as HTMLButtonElement;
+          expect(createButton.disabled).toBe(false);
+        });
+
+        describe("when submitting a task", () => {
+          beforeEach(async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+            await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+          });
+
+          it("quick-adds to the unlinked BB project with its selected triggers", () => {
+            expect(quickAddCalls[0]).toEqual({
+              projectId: "proj_other",
+              prompt: { text: "Fix checkout", mentions: [] },
+              status: "todo",
+              taskType: "task",
+              triggerIds: ["plan", "build"],
+            });
+          });
+        });
+      });
+
+      describe("after switching to a BB project with multiple linked Tasks projects", () => {
+        beforeEach(async () => {
+          fireEvent.change(statusSelect, { target: { value: "todo" } });
+          fireEvent.change(projectSelect, { target: { value: "proj_conflict" } });
+          await slot.findByText(/multiple linked Tasks projects/);
+          await waitFor(() => expect(projectSelect.value).toBe("proj_conflict"));
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Fix checkout" },
+          });
+        });
+
+        it("names the conflicting trackers", () => {
           expect(
-            slot.getByText(/This BB project has no linked Tasks project/),
+            slot.getByText(/Darkknight \(DAR\), Default \(DEF\)\. Unlink all but one/),
           ).toBeTruthy();
         });
 
-        it("disables triggers for the unlinked project", () => {
+        it("disables triggers for the ambiguous project", () => {
           const planCheckbox = slot.getByRole("checkbox", {
             name: "Plan the work",
           }) as HTMLInputElement;
           expect(planCheckbox.disabled).toBe(true);
         });
 
-        it("disables task creation for the unlinked project", () => {
+        it("disables task creation for the ambiguous project", () => {
           const createButton = slot.getByRole("button", {
             name: "Create task",
           }) as HTMLButtonElement;
           expect(createButton.disabled).toBe(true);
         });
       });
+    });
+  });
+
+  describe("quick add mentions", () => {
+    let slot: RenderedSlot;
+    let prompt: HTMLTextAreaElement;
+    let quickAddCalls: Array<Record<string, unknown>>;
+    let mountQuickAddBoard: () => RenderedSlot;
+
+    beforeEach(async () => {
+      quickAddCalls = [];
+      mountQuickAddBoard = () => mountBoard({
+        rpc: {
+          skills_list: () => ({
+            skills: [makeSkill("plan-the-work", "project", "Plan the work")],
+          }),
+          quick_add: (input) => {
+            quickAddCalls.push(input as Record<string, unknown>);
+            return {
+              task: {
+                id: "task_1",
+                key: "TFT-1",
+                title: "Fix checkout",
+                status: input.status,
+                taskType: input.taskType ?? "task",
+              },
+              runs: [],
+            };
+          },
+        },
+        sdk: {
+          threads: {
+            list: async () => [
+              makeThreadListItem("thr_review", "Review thread"),
+              makeThreadListItem("thr_other", "Other thread"),
+            ],
+          },
+        },
+      });
+      slot = mountQuickAddBoard();
+      prompt = (await slot.findByLabelText("Task prompt")) as HTMLTextAreaElement;
+    });
+
+    it("filters skill suggestions from the task prompt", async () => {
+      fireEvent.change(prompt, { target: { value: "Check /plan" } });
+
+      expect(await slot.findByRole("option", { name: /\/plan-the-work/ })).toBeTruthy();
+    });
+
+    it("filters thread suggestions by title", async () => {
+      fireEvent.change(prompt, { target: { value: "Check @rev" } });
+
+      expect(await slot.findByRole("option", { name: /@Review thread/ })).toBeTruthy();
+      expect(slot.queryByRole("option", { name: /@Other thread/ })).toBeNull();
+    });
+
+    it("allows Enter to insert a newline without creating a task", () => {
+      fireEvent.change(prompt, { target: { value: "First line" } });
+
+      const notPrevented = fireEvent.keyDown(prompt, { key: "Enter" });
+
+      expect(notPrevented).toBe(true);
+      expect(quickAddCalls).toHaveLength(0);
+    });
+
+    describe("when a skill is selected", () => {
+      beforeEach(async () => {
+        fireEvent.change(prompt, { target: { value: "Check /plan" } });
+        const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+        fireEvent.pointerDown(option);
+        await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+      });
+
+      it("inserts the skill token", () => {
+        expect(prompt.value).toBe("Check /plan-the-work ");
+      });
+
+      it("submits the skill resource metadata", async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+        expect(quickAddCalls[0]).toMatchObject({
+          prompt: {
+            text: "Check /plan-the-work ",
+            mentions: [
+              {
+                start: 6,
+                end: 6 + "/plan-the-work".length,
+                resource: {
+                  kind: "command",
+                  source: "skill",
+                  trigger: "/",
+                  name: "plan-the-work",
+                  origin: "project",
+                  label: "plan-the-work",
+                  argumentHint: null,
+                },
+              },
+            ],
+          },
+        });
+      });
+    });
+
+    describe("when a thread is selected", () => {
+      beforeEach(async () => {
+        fireEvent.change(prompt, { target: { value: "Check @rev" } });
+        const option = await slot.findByRole("option", { name: /@Review thread/ });
+        fireEvent.pointerDown(option);
+        await slot.findByRole("button", { name: "Remove thread Review thread" });
+      });
+
+      it("inserts the serialized thread token", () => {
+        expect(prompt.value).toBe("Check @thread:thr_review ");
+      });
+
+      it("displays the thread name on its mention chip", () => {
+        const removeButton = slot.getByRole("button", { name: "Remove thread Review thread" });
+
+        expect(removeButton.parentElement?.textContent).toBe("@Review thread×");
+      });
+
+      it("displays the thread name inline without changing the raw value", () => {
+        const inline = slot.getByText("@Review thread", {
+          selector: "[data-inline-thread-mention]",
+        });
+
+        expect(inline.getAttribute("data-inline-thread-mention")).toBe("thr_review");
+        expect(inline.previousSibling?.textContent).toBe("@thread:thr_review");
+        expect(prompt.value).toBe("Check @thread:thr_review ");
+        expect(prompt.style.color).toBe("transparent");
+        expect(prompt.style.backgroundColor).toBe("transparent");
+      });
+
+      it("synchronizes the inline display scroll position", () => {
+        const overlay = slot
+          .getByText("@Review thread", { selector: "[data-inline-thread-mention]" })
+          .closest("[data-mention-overlay]") as HTMLDivElement;
+        prompt.scrollTop = 24;
+        prompt.scrollLeft = 4;
+
+        fireEvent.scroll(prompt);
+
+        expect(overlay.scrollTop).toBe(24);
+        expect(overlay.scrollLeft).toBe(4);
+      });
+
+      it("submits the thread resource metadata", async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+        expect(quickAddCalls[0]).toMatchObject({
+          prompt: {
+            text: "Check @thread:thr_review ",
+            mentions: [
+              {
+                start: 6,
+                end: 6 + "@thread:thr_review".length,
+                resource: {
+                  kind: "thread",
+                  threadId: "thr_review",
+                  projectId: "proj_1",
+                  label: "Review thread",
+                },
+              },
+            ],
+          },
+        });
+      });
+
+      it("removes the thread mention with its chip", () => {
+        fireEvent.click(slot.getByRole("button", { name: "Remove thread Review thread" }));
+
+        expect(slot.queryByRole("button", { name: "Remove thread Review thread" })).toBeNull();
+        expect(prompt.value).toBe("Check  ");
+      });
+
+      describe("when returning to the page", () => {
+        beforeEach(async () => {
+          slot.lifecycle.unmount();
+          slots = slots.filter((entry) => entry !== slot);
+          slot = mountQuickAddBoard();
+          prompt = (await slot.findByLabelText("Task prompt")) as HTMLTextAreaElement;
+        });
+
+        it("restores the prompt text", () => {
+          expect(prompt.value).toBe("Check @thread:thr_review ");
+        });
+
+        it("restores the thread mention chip", () => {
+          expect(slot.getByRole("button", { name: "Remove thread Review thread" })).toBeTruthy();
+        });
+
+        it("restores the inline thread name", () => {
+          expect(
+            slot.getByText("@Review thread", { selector: "[data-inline-thread-mention]" }),
+          ).toBeTruthy();
+        });
+
+        it("submits the restored thread metadata", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+          await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+          expect(quickAddCalls[0]).toMatchObject({
+            prompt: {
+              text: "Check @thread:thr_review ",
+              mentions: [
+                {
+                  resource: {
+                    kind: "thread",
+                    threadId: "thr_review",
+                    projectId: "proj_1",
+                    label: "Review thread",
+                  },
+                },
+              ],
+            },
+          });
+        });
+      });
+    });
+
+    it("uses Enter to select a thread instead of submitting the task", async () => {
+      fireEvent.change(prompt, { target: { value: "Check @rev" } });
+      await slot.findByRole("listbox", { name: "Thread suggestions" });
+
+      fireEvent.keyDown(prompt, { key: "Enter" });
+
+      expect(prompt.value).toBe("Check @thread:thr_review ");
+      expect(quickAddCalls).toHaveLength(0);
     });
   });
 
@@ -482,6 +783,40 @@ describe("Thin Factory page", () => {
       expect(slot.queryByRole("checkbox", { name: "Fix bug" })).toBeNull();
     });
 
+    it("offers investigation as a task type", () => {
+      const option = within(taskTypeSelect).getByRole("option", {
+        name: "Investigation",
+      }) as HTMLOptionElement;
+      expect(option.value).toBe("investigation");
+    });
+
+    it("offers Documentation as the first task type", () => {
+      const firstOption = within(taskTypeSelect).getAllByRole("option")[0] as HTMLOptionElement;
+      expect(firstOption.value).toBe("documentation");
+      expect(firstOption.textContent).toBe("Documentation");
+    });
+
+    describe("when submitting a Documentation task", () => {
+      beforeEach(async () => {
+        fireEvent.change(taskTypeSelect, { target: { value: "documentation" } });
+        fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+          target: { value: "Document the plugin" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+      });
+
+      it("sends the Documentation task type without task or bug triggers", () => {
+        expect(quickAddCalls[0]).toEqual({
+          projectId: "proj_1",
+          prompt: { text: "Document the plugin", mentions: [] },
+          status: "todo",
+          taskType: "documentation",
+          triggerIds: [],
+        });
+      });
+    });
+
     describe("after selecting the bug task type", () => {
       beforeEach(async () => {
         fireEvent.change(taskTypeSelect, { target: { value: "bug" } });
@@ -511,7 +846,7 @@ describe("Thin Factory page", () => {
         it("sends the selected task type and matching trigger", () => {
           expect(quickAddCalls[0]).toEqual({
             projectId: "proj_1",
-            prompt: "Crash on checkout",
+            prompt: { text: "Crash on checkout", mentions: [] },
             status: "todo",
             taskType: "bug",
             triggerIds: ["bug-fix"],
@@ -811,6 +1146,206 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("renaming a task", () => {
+      let slot: RenderedSlot;
+      let renameCalls: Array<Record<string, unknown>>;
+      let boardTasks: BoardTask[];
+      let renameError: Error | null;
+
+      beforeEach(async () => {
+        renameCalls = [];
+        renameError = null;
+        boardTasks = [
+          makeBoardTask({
+            id: "t1",
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: "todo",
+          }),
+        ];
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          rpc: {
+            board_get: () => ({
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
+              tasks: boardTasks,
+            }),
+            rename_task: (input) => {
+              renameCalls.push(input as Record<string, unknown>);
+              if (renameError !== null) throw renameError;
+              boardTasks = boardTasks.map((task) =>
+                task.id === input.taskId ? { ...task, title: input.title } : task,
+              );
+              const task = boardTasks.find((entry) => entry.id === input.taskId)!;
+              return {
+                task: {
+                  id: task.id,
+                  key: task.key,
+                  title: task.title,
+                  status: task.status,
+                  taskType: task.taskType,
+                },
+              };
+            },
+          },
+        });
+        await slot.findByText("Fix checkout");
+      });
+
+      const openEditor = async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Rename task TFT-1" }));
+        return (await slot.findByRole("textbox", {
+          name: "Task title for TFT-1",
+        })) as HTMLTextAreaElement;
+      };
+
+      it("shows an icon-only rename action", () => {
+        const button = slot.getByRole("button", { name: "Rename task TFT-1" });
+        expect(button.textContent).toBe("");
+        expect(button.querySelector("svg")).not.toBeNull();
+      });
+
+      describe("when the editor opens", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+        });
+
+        it("opens a rename dialog", () => {
+          expect(slot.getByRole("dialog", { name: "Rename task TFT-1" })).toBeTruthy();
+        });
+
+        it("prefills the current title", () => {
+          expect(input.value).toBe("Fix checkout");
+        });
+
+        it("shows three lines in a full-width textarea", () => {
+          expect(input.rows).toBe(3);
+          expect(input.className).toContain("w-full");
+        });
+
+        it("disables dragging for the task card", () => {
+          expect(input.closest("article")!.draggable).toBe(false);
+        });
+      });
+
+      describe("when saving a changed title with Enter", () => {
+        beforeEach(async () => {
+          const input = await openEditor();
+          fireEvent.change(input, { target: { value: "  Fix checkout redirect  " } });
+          fireEvent.keyDown(input, { key: "Enter" });
+          await waitFor(() => expect(renameCalls).toHaveLength(1));
+          await slot.findByText("Fix checkout redirect");
+        });
+
+        it("sends the trimmed title", () => {
+          expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+        });
+
+        it("shows the refreshed title", () => {
+          expect(slot.getByText("Fix checkout redirect")).toBeTruthy();
+        });
+
+        it("closes the editor", () => {
+          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        });
+
+        it("announces the rename", () => {
+          expect(slot.getByText("Renamed TFT-1")).toBeTruthy();
+        });
+      });
+
+      it("saves a changed title with the Save button", async () => {
+        const input = await openEditor();
+        fireEvent.change(input, { target: { value: "Fix checkout redirect" } });
+        fireEvent.click(slot.getByRole("button", { name: "Save" }));
+        await waitFor(() => expect(renameCalls).toHaveLength(1));
+        expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+      });
+
+      describe("when saving the unchanged title", () => {
+        beforeEach(async () => {
+          await openEditor();
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await waitFor(() =>
+            expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull(),
+          );
+        });
+
+        it("does not call the rename RPC", () => {
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      describe("with a blank title", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "   " } });
+        });
+
+        it("disables the Save button", () => {
+          expect((slot.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(
+            true,
+          );
+        });
+
+        it("does not submit with Enter", () => {
+          fireEvent.keyDown(input, { key: "Enter" });
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      describe("when pressing Escape", () => {
+        beforeEach(async () => {
+          const input = await openEditor();
+          fireEvent.change(input, { target: { value: "Discard this draft" } });
+          fireEvent.keyDown(input, { key: "Escape" });
+        });
+
+        it("restores the title view", () => {
+          expect(slot.getByText("Fix checkout")).toBeTruthy();
+          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        });
+
+        it("does not rename the task", () => {
+          expect(renameCalls).toHaveLength(0);
+        });
+      });
+
+      it("cancels with the Cancel button", async () => {
+        const input = await openEditor();
+        fireEvent.change(input, { target: { value: "Discard this draft" } });
+        fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+        expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+        expect(renameCalls).toHaveLength(0);
+      });
+
+      describe("when renaming fails", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          renameError = new Error("Rename failed");
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "Keep this draft" } });
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await slot.findByText("Rename failed");
+          await waitFor(() => expect(input.disabled).toBe(false));
+        });
+
+        it("shows the error", () => {
+          expect(slot.getByText("Rename failed")).toBeTruthy();
+        });
+
+        it("keeps the draft open", () => {
+          expect(input.value).toBe("Keep this draft");
+        });
+      });
+    });
+
     describe("realtime updates", () => {
       let slot: RenderedSlot;
       let boardCalls: number;
@@ -1026,6 +1561,14 @@ describe("Thin Factory settings", () => {
         expect(taskType.value).toBe("task");
       });
 
+      it("offers investigation as a task type", () => {
+        const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+        const option = within(taskType).getByRole("option", {
+          name: "Investigation",
+        }) as HTMLOptionElement;
+        expect(option.value).toBe("investigation");
+      });
+
       it("uses plan thread mode by default", () => {
         const mode = slot.getByLabelText("To do trigger 1 thread mode") as HTMLSelectElement;
         expect(mode.value).toBe("plan");
@@ -1130,56 +1673,121 @@ describe("Thin Factory settings", () => {
         await slot.findByText("Triggers");
         fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
         prompt = (await slot.findByLabelText("To do trigger 1 prompt")) as HTMLTextAreaElement;
-        fireEvent.change(prompt, { target: { value: "Check the issue" } });
-        fireEvent.change(slot.getByLabelText("Add skill to To do trigger 1"), {
-          target: { value: "project:plan-the-work" },
-        });
-        await slot.findByRole("button", { name: "Remove skill plan-the-work" });
       });
 
-      it("inserts the skill mention into the prompt", () => {
-        expect(prompt.value).toContain("/plan-the-work");
-      });
-
-      it("shows a remove control for the inserted skill", () => {
-        expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
-      });
-
-      describe("when surrounding text is edited", () => {
-        beforeEach(() => {
-          fireEvent.change(prompt, { target: { value: `Please ${prompt.value}` } });
+      describe("skill suggestions", () => {
+        it("removes the separate skill select", () => {
+          expect(slot.queryByLabelText("Add skill to To do trigger 1")).toBeNull();
         });
 
-        it("keeps the skill mention after editing the text", () => {
+        it("filters skills using the typed slash query", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /plan" } });
+
+          expect(await slot.findByRole("option", { name: /\/plan-the-work/ })).toBeTruthy();
+          expect(slot.queryByRole("option", { name: /\/review/ })).toBeNull();
+        });
+
+        it("selects the highlighted skill with the keyboard", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /" } });
+          await slot.findByRole("listbox", { name: "Skill suggestions" });
+
+          fireEvent.keyDown(prompt, { key: "ArrowDown" });
+          fireEvent.keyDown(prompt, { key: "Enter" });
+
+          await slot.findByRole("button", { name: "Remove skill review" });
+          expect(prompt.value).toBe("Check /review ");
+        });
+
+        it("dismisses suggestions with Escape", async () => {
+          fireEvent.change(prompt, { target: { value: "Check /" } });
+          await slot.findByRole("listbox", { name: "Skill suggestions" });
+
+          fireEvent.keyDown(prompt, { key: "Escape" });
+
+          expect(slot.queryByRole("listbox", { name: "Skill suggestions" })).toBeNull();
+        });
+      });
+
+      describe("when a skill is selected", () => {
+        beforeEach(async () => {
+          fireEvent.change(prompt, { target: { value: "Check the issue /plan" } });
+          const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+        });
+
+        it("replaces the typed query with the skill mention", () => {
+          expect(prompt.value).toBe("Check the issue /plan-the-work ");
+        });
+
+        it("shows a remove control for the inserted skill", () => {
           expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
         });
 
-        describe("when saving", () => {
-          beforeEach(async () => {
-            fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
-            await waitFor(() => expect(saved).not.toBeNull());
+        describe("when surrounding text is edited", () => {
+          beforeEach(() => {
+            fireEvent.change(prompt, { target: { value: `Please ${prompt.value}` } });
           });
 
-          it("saves the shifted mention range", () => {
-            const trigger = saved!.triggers.todo[0]!;
-            expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
-            expect(trigger.prompt.mentions).toHaveLength(1);
-            const mention = trigger.prompt.mentions[0]!;
-            expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+          it("keeps the skill mention after editing the text", () => {
+            expect(slot.getByRole("button", { name: "Remove skill plan-the-work" })).toBeTruthy();
           });
 
-          it("saves the mention resource metadata", () => {
-            const trigger = saved!.triggers.todo[0]!;
-            expect(trigger.prompt.mentions[0]!.resource).toEqual({
-              kind: "command",
-              source: "skill",
-              trigger: "/",
-              name: "plan-the-work",
-              origin: "project",
-              label: "plan-the-work",
-              argumentHint: null,
+          describe("when saving", () => {
+            beforeEach(async () => {
+              fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+              await waitFor(() => expect(saved).not.toBeNull());
+            });
+
+            it("saves the shifted mention range", () => {
+              const trigger = saved!.triggers.todo[0]!;
+              expect(trigger.prompt.text.startsWith("Please ")).toBe(true);
+              expect(trigger.prompt.mentions).toHaveLength(1);
+              const mention = trigger.prompt.mentions[0]!;
+              expect(trigger.prompt.text.slice(mention.start, mention.end)).toBe("/plan-the-work");
+            });
+
+            it("saves the mention resource metadata", () => {
+              const trigger = saved!.triggers.todo[0]!;
+              expect(trigger.prompt.mentions[0]!.resource).toEqual({
+                kind: "command",
+                source: "skill",
+                trigger: "/",
+                name: "plan-the-work",
+                origin: "project",
+                label: "plan-the-work",
+                argumentHint: null,
+              });
             });
           });
+        });
+      });
+
+      describe("when selecting immediately before a newline", () => {
+        beforeEach(async () => {
+          const caret = "Check /plan".length;
+          fireEvent.change(prompt, {
+            target: { value: "Check /plan\nnext", selectionStart: caret, selectionEnd: caret },
+          });
+          const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+          await act(async () => {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          });
+        });
+
+        it("keeps suggestions closed", () => {
+          expect(slot.queryByRole("listbox", { name: "Skill suggestions" })).toBeNull();
+        });
+
+        it("restores the caret to the end of the mention", () => {
+          expect(prompt.selectionStart).toBe("Check /plan-the-work".length);
+          expect(prompt.selectionEnd).toBe("Check /plan-the-work".length);
+        });
+
+        it("preserves the following newline", () => {
+          expect(prompt.value).toBe("Check /plan-the-work\nnext");
         });
       });
     });

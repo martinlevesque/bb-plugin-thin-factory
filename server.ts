@@ -12,6 +12,7 @@ export default async function plugin(bb: BbPluginApi) {
     board_get: (input) => core.getBoard(input),
     quick_add: (input) => core.quickAdd(input),
     move_task: (input) => core.moveTask(input),
+    rename_task: async (input) => ({ task: await core.renameTask(input) }),
   });
 
   bb.background.service("task-watch", {

@@ -12,6 +12,7 @@ import {
   TRIGGER_ENVIRONMENTS,
   isDefaultsReady,
 } from "../shared/model";
+import { promptMentionToken } from "../shared/prompt";
 
 const taskStatusSchema = z.enum(TASK_STATUSES);
 const taskTypeSchema = z.enum(TASK_TYPES);
@@ -21,21 +22,31 @@ const triggerEnvironmentSchema = z.enum(TRIGGER_ENVIRONMENTS);
 const promptSkillOriginSchema = z.enum(["builtin", "project", "user"]);
 const skillOriginSchema = z.enum(["project", "user"]);
 
-const promptMentionSchema = z
+export const promptMentionSchema = z
   .object({
     start: z.number().int().nonnegative(),
     end: z.number().int().positive(),
-    resource: z
-      .object({
-        kind: z.literal("command"),
-        source: z.literal("skill"),
-        trigger: z.enum(["/", "$"]),
-        name: z.string().min(1),
-        origin: promptSkillOriginSchema,
-        label: z.string(),
-        argumentHint: z.string().nullable(),
-      })
-      .strict(),
+    resource: z.discriminatedUnion("kind", [
+      z
+        .object({
+          kind: z.literal("command"),
+          source: z.literal("skill"),
+          trigger: z.enum(["/", "$"]),
+          name: z.string().min(1),
+          origin: promptSkillOriginSchema,
+          label: z.string(),
+          argumentHint: z.string().nullable(),
+        })
+        .strict(),
+      z
+        .object({
+          kind: z.literal("thread"),
+          threadId: z.string().min(1),
+          projectId: z.string().optional(),
+          label: z.string(),
+        })
+        .strict(),
+    ]),
   })
   .strict();
 
@@ -63,7 +74,7 @@ const promptDraftSchema = z
         });
         return;
       }
-      const token = `${mention.resource.trigger}${mention.resource.name}`;
+      const token = promptMentionToken(mention.resource);
       if (draft.text.slice(mention.start, mention.end) !== token) {
         ctx.addIssue({
           code: "custom",
@@ -201,6 +212,7 @@ const boardProjectSchema = z.object({
   name: z.string(),
   prefix: z.string().nullable(),
   tasksProjectId: z.string().nullable(),
+  conflictingTasksProjects: z.array(z.string()),
 });
 
 export const boardDataSchema = z.object({
@@ -241,10 +253,16 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         projectId: z.string(),
-        prompt: z
-          .string()
-          .min(1, "Write a task prompt first.")
-          .refine((value) => value.trim().length > 0, "Write a task prompt first."),
+        prompt: z.union([
+          promptDraftSchema.refine(
+            (draft) => draft.text.trim().length > 0,
+            "Write a task prompt first.",
+          ),
+          z
+            .string()
+            .min(1, "Write a task prompt first.")
+            .refine((value) => value.trim().length > 0, "Write a task prompt first."),
+        ]),
         status: taskStatusSchema,
         taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
         triggerIds: z.array(z.string()).default([]),
@@ -266,5 +284,14 @@ export const rpcContract = defineRpcContract({
       task: taskSummarySchema,
       runs: z.array(boardRunSchema),
     }),
+  },
+  rename_task: {
+    input: z
+      .object({
+        taskId: z.string(),
+        title: z.string().trim().min(1, "Task title cannot be empty."),
+      })
+      .strict(),
+    output: z.object({ task: taskSummarySchema }),
   },
 });

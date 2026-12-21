@@ -35,8 +35,8 @@ export function ThinFactoryPage() {
         board={state.board}
         enabledStatuses={state.enabledStatuses}
         selectedProjectId={state.selectedProjectId}
-        selectedProject={state.selectedProject}
-        linked={state.linked}
+        projectLinkError={state.projectLinkError}
+        canCreate={state.canCreate}
         defaultsReady={state.defaultsReady}
         loading={state.loading}
         boardError={state.boardError}
@@ -51,6 +51,7 @@ export function ThinFactoryPage() {
         enabledStatuses={state.enabledStatuses}
         loading={state.loading}
         onMoveTask={state.moveTask}
+        onRenameTask={state.renameTask}
         onOpenThread={(threadId) => navigate.toThread(threadId, { split: true })}
       />
     </PageFrame>

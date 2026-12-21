@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server/contract";
 import {
-  NO_LINKED_TASKS_PROJECT_MESSAGE,
   enabledStatusesInOrder,
   isDefaultsReady,
+  multipleLinkedTasksProjectsMessage,
   type BoardData,
   type BoardRun,
   type BoardTask,
+  type PromptDraft,
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
@@ -17,7 +18,7 @@ import { errorMessage } from "../shared/util";
 import { STATUS_LABELS } from "./labels";
 
 export interface QuickAddInput {
-  prompt: string;
+  prompt: PromptDraft;
   status: TaskStatus;
   taskType: TaskType;
   triggerIds: string[];
@@ -112,7 +113,11 @@ export function useBoardState(contextProjectId: string | null) {
   );
   const selectedProject =
     board?.projects.find((project) => project.id === selectedProjectId) ?? null;
-  const linked = selectedProject !== null && selectedProject.tasksProjectId !== null;
+  const projectLinkError =
+    selectedProject !== null && selectedProject.conflictingTasksProjects.length > 0
+      ? multipleLinkedTasksProjectsMessage(selectedProject.conflictingTasksProjects)
+      : null;
+  const canCreate = selectedProject !== null && projectLinkError === null;
   const defaultsReady = config !== null && isDefaultsReady(config.defaults);
 
   const selectProject = useCallback(
@@ -130,7 +135,7 @@ export function useBoardState(contextProjectId: string | null) {
     async (input: QuickAddInput): Promise<boolean> => {
       setActionError(null);
       setNotice(null);
-      if (taskTitleFromPrompt(input.prompt) === null) {
+      if (taskTitleFromPrompt(input.prompt.text) === null) {
         setActionError("Write a task prompt first.");
         return false;
       }
@@ -138,8 +143,8 @@ export function useBoardState(contextProjectId: string | null) {
         setActionError("Choose a BB project first.");
         return false;
       }
-      if (!linked) {
-        setActionError(NO_LINKED_TASKS_PROJECT_MESSAGE);
+      if (!canCreate) {
+        setActionError(projectLinkError ?? "Choose a BB project first.");
         return false;
       }
       try {
@@ -158,7 +163,7 @@ export function useBoardState(contextProjectId: string | null) {
         return false;
       }
     },
-    [linked, refreshBoard, rpc, selectedProjectId],
+    [canCreate, projectLinkError, refreshBoard, rpc, selectedProjectId],
   );
 
   const moveTask = useCallback(
@@ -177,13 +182,38 @@ export function useBoardState(contextProjectId: string | null) {
     [refreshBoard, rpc],
   );
 
+  const renameTask = useCallback(
+    async (task: BoardTask, title: string): Promise<boolean> => {
+      setActionError(null);
+      setNotice(null);
+      const nextTitle = title.trim();
+      if (nextTitle === "") {
+        setActionError("Task title cannot be empty.");
+        return false;
+      }
+      if (nextTitle === task.title) return true;
+      try {
+        const result = await rpc.call("rename_task", { taskId: task.id, title: nextTitle });
+        setNotice(`Renamed ${result.task.key}`);
+        await refreshBoard(selectedProjectRef.current);
+        return true;
+      } catch (cause) {
+        setActionError(errorMessage(cause));
+        await refreshBoard(selectedProjectRef.current);
+        return false;
+      }
+    },
+    [refreshBoard, rpc],
+  );
+
   return {
     config,
     board,
     enabledStatuses,
     selectedProjectId,
     selectedProject,
-    linked,
+    projectLinkError,
+    canCreate,
     defaultsReady,
     loading,
     configError,
@@ -193,5 +223,6 @@ export function useBoardState(contextProjectId: string | null) {
     selectProject,
     createTask,
     moveTask,
+    renameTask,
   };
 }
