@@ -9,7 +9,12 @@ import {
   type Trigger,
   type TriggerEnvironment,
 } from "../shared/model";
-import { reconcilePromptMentions, removeSkillMention } from "../shared/prompt";
+import {
+  promptMentionDisplayText,
+  promptMentionToken,
+  reconcilePromptMentions,
+  removePromptMention,
+} from "../shared/prompt";
 import {
   TASK_TYPE_COLORS,
   TASK_TYPE_LABELS,
@@ -130,24 +135,30 @@ export function TriggerEditor({
       />
       {validMentions.length > 0 ? (
         <div className="flex flex-wrap gap-1">
-          {validMentions.map((mention) => (
-            <span
-              key={`${mention.start}:${mention.end}:${mention.resource.name}`}
-              className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-xs font-medium"
-            >
-              /{mention.resource.name}
-              <button
-                type="button"
-                aria-label={`Remove skill ${mention.resource.name}`}
-                className="text-muted-foreground hover:text-foreground"
-                onClick={() =>
-                  onChange({ ...trigger, prompt: removeSkillMention(trigger.prompt, mention) })
-                }
+          {validMentions.map((mention) => {
+            const token = promptMentionToken(mention.resource);
+            const name =
+              mention.resource.kind === "thread" ? mention.resource.label : mention.resource.name;
+            const kind = mention.resource.kind === "thread" ? "thread" : "skill";
+            return (
+              <span
+                key={`${mention.start}:${mention.end}:${token}`}
+                className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-xs font-medium"
               >
-                ×
-              </button>
-            </span>
-          ))}
+                {promptMentionDisplayText(mention.resource)}
+                <button
+                  type="button"
+                  aria-label={`Remove ${kind} ${name}`}
+                  className="text-muted-foreground hover:text-foreground"
+                  onClick={() =>
+                    onChange({ ...trigger, prompt: removePromptMention(trigger.prompt, mention) })
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            );
+          })}
         </div>
       ) : null}
       <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">

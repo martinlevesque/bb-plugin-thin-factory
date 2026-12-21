@@ -12,6 +12,7 @@ import {
   type BoardRun,
   type BoardTask,
   type MutationResult,
+  type PromptDraft,
   type SkillOption,
   type TaskStatus,
   type TaskSummary,
@@ -36,7 +37,7 @@ export interface BoardGetArgs {
 
 export interface QuickAddArgs {
   projectId: string;
-  prompt: string;
+  prompt: PromptDraft | string;
   status: TaskStatus;
   taskType?: TaskType;
   triggerIds: string[];
@@ -102,6 +103,10 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
     timer = setTimeout(finish, ms);
     signal.addEventListener("abort", finish, { once: true });
   });
+}
+
+function normalizeQuickAddPrompt(prompt: PromptDraft | string): PromptDraft {
+  return typeof prompt === "string" ? { text: prompt, mentions: [] } : prompt;
 }
 
 function summarizeTask(
@@ -286,6 +291,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
               config,
               bbProjectId: linkedBbProjectId,
               task,
+              taskMentions: store.getTaskPromptMentions(task.id),
               trigger,
               now,
             }),
@@ -302,6 +308,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   const quickAdd = (input: QuickAddArgs) =>
     runExclusive(async (): Promise<MutationResult> => {
+      const prompt = normalizeQuickAddPrompt(input.prompt);
       const bbProjectList = await listActiveBbProjects();
       const bbProject = bbProjectList.find((entry) => entry.id === input.projectId);
       if (bbProject === undefined) {
@@ -328,7 +335,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         }
       }
       const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
-      const title = taskTitleFromPrompt(input.prompt);
+      const title = taskTitleFromPrompt(prompt.text);
       if (title === null) throw new Error("Write a task prompt first.");
       if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
         throw new Error(
@@ -346,13 +353,14 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const task = await tasks.createTask({
         projectId: project.id,
         title,
-        description: input.prompt.trim(),
+        description: prompt.text.trim(),
         status: input.status,
       });
       await rememberUsedProject(bbProject.id);
       store.upsertTaskState(task, now());
       store.recordStatusEntry(task.id, task.status, now());
       store.setTaskType(task.id, taskType);
+      store.setTaskPromptMentions(task.id, prompt.mentions);
 
       const runs: BoardRun[] = [];
       if (selected.length > 0) {
@@ -365,6 +373,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
               config,
               bbProjectId: bbProject.id,
               task,
+              taskMentions: prompt.mentions,
               trigger,
               now,
             }),
@@ -420,6 +429,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
                 config,
                 bbProjectId: linkedBbProjectId,
                 task: updated,
+                taskMentions: store.getTaskPromptMentions(updated.id),
                 trigger,
                 now,
               }),

@@ -8,6 +8,7 @@ import {
   type BoardData,
   type BoardRun,
   type BoardTask,
+  type PromptDraft,
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
@@ -17,7 +18,7 @@ import { errorMessage } from "../shared/util";
 import { STATUS_LABELS } from "./labels";
 
 export interface QuickAddInput {
-  prompt: string;
+  prompt: PromptDraft;
   status: TaskStatus;
   taskType: TaskType;
   triggerIds: string[];
@@ -134,7 +135,7 @@ export function useBoardState(contextProjectId: string | null) {
     async (input: QuickAddInput): Promise<boolean> => {
       setActionError(null);
       setNotice(null);
-      if (taskTitleFromPrompt(input.prompt) === null) {
+      if (taskTitleFromPrompt(input.prompt.text) === null) {
         setActionError("Write a task prompt first.");
         return false;
       }

@@ -48,6 +48,12 @@ export interface SkillOption {
   origin: SkillOrigin;
 }
 
+export interface ThreadOption {
+  id: string;
+  projectId: string;
+  label: string;
+}
+
 export interface PromptSkillMentionResource {
   kind: "command";
   source: "skill";
@@ -58,10 +64,19 @@ export interface PromptSkillMentionResource {
   argumentHint: string | null;
 }
 
+export interface PromptThreadMentionResource {
+  kind: "thread";
+  threadId: string;
+  projectId?: string;
+  label: string;
+}
+
+export type PromptMentionResource = PromptSkillMentionResource | PromptThreadMentionResource;
+
 export interface PromptMention {
   start: number;
   end: number;
-  resource: PromptSkillMentionResource;
+  resource: PromptMentionResource;
 }
 
 export interface PromptDraft {

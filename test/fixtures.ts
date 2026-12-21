@@ -9,6 +9,7 @@ import {
   type TaskStatus,
   type ThinFactoryConfig,
   type ThreadDefaults,
+  type ThreadOption,
   type Trigger,
 } from "../shared/model";
 import type { TasksProject, TasksTask } from "../server/tasks";
@@ -197,4 +198,12 @@ export function makeSkill(
   description: string | null = null,
 ): SkillOption {
   return { name, origin, description };
+}
+
+export function makeThread(
+  id = "thr_1",
+  label = "Thread",
+  projectId = "proj_1",
+): ThreadOption {
+  return { id, label, projectId };
 }

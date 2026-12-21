@@ -37,12 +37,13 @@ beforeAll(async () => {
 afterEach(() => {
   for (const slot of slots) slot.lifecycle.unmount();
   slots = [];
+  window.localStorage.clear();
 });
 
 function mountNav(
   rpc: TestRpc,
   contextProjectId: string | null = "proj_ctx",
-  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads">> = {},
+  options: Partial<Pick<RenderSlotOptions<typeof rpcContract>, "threads" | "sdk">> = {},
 ) {
   const slot = renderSlot(
     app.navPanels[0]!,
@@ -51,6 +52,7 @@ function mountNav(
       context: { projectId: contextProjectId },
       experimental_rpcContract: rpcContract,
       rpc,
+      sdk: { threads: { list: async () => [] } },
       ...options,
     },
   );
@@ -91,6 +93,10 @@ function makeThreadState(
       workEnvironmentIds: [],
     },
   };
+}
+
+function makeThreadListItem(id: string, title: string, projectId = "proj_1") {
+  return { id, title, titleFallback: null, projectId } as never;
 }
 
 function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
@@ -140,6 +146,7 @@ function mountBoard(options: {
   rpc?: Partial<TestRpc>;
   contextProjectId?: string | null;
   threads?: NonNullable<RenderSlotOptions<typeof rpcContract>["threads"]>;
+  sdk?: NonNullable<RenderSlotOptions<typeof rpcContract>["sdk"]>;
 } = {}): RenderedSlot {
   const config = options.config ?? makeConfig();
   const projects = options.projects ?? [makeBoardProject()];
@@ -160,7 +167,10 @@ function mountBoard(options: {
       ...options.rpc,
     }),
     options.contextProjectId ?? "proj_ctx",
-    options.threads === undefined ? {} : { threads: options.threads },
+    {
+      ...(options.threads === undefined ? {} : { threads: options.threads }),
+      ...(options.sdk === undefined ? {} : { sdk: options.sdk }),
+    },
   );
 }
 
@@ -390,7 +400,7 @@ describe("Thin Factory page", () => {
           it("sends the prompt, selected status, and checked triggers", () => {
             expect(quickAddCalls[0]).toEqual({
               projectId: "proj_ctx",
-              prompt: "Fix checkout\nDetails here",
+              prompt: { text: "Fix checkout\nDetails here", mentions: [] },
               status: "todo",
               taskType: "task",
               triggerIds: ["plan"],
@@ -446,7 +456,7 @@ describe("Thin Factory page", () => {
           it("quick-adds to the unlinked BB project with its selected triggers", () => {
             expect(quickAddCalls[0]).toEqual({
               projectId: "proj_other",
-              prompt: "Fix checkout",
+              prompt: { text: "Fix checkout", mentions: [] },
               status: "todo",
               taskType: "task",
               triggerIds: ["plan", "build"],
@@ -486,6 +496,236 @@ describe("Thin Factory page", () => {
           expect(createButton.disabled).toBe(true);
         });
       });
+    });
+  });
+
+  describe("quick add mentions", () => {
+    let slot: RenderedSlot;
+    let prompt: HTMLTextAreaElement;
+    let quickAddCalls: Array<Record<string, unknown>>;
+    let mountQuickAddBoard: () => RenderedSlot;
+
+    beforeEach(async () => {
+      quickAddCalls = [];
+      mountQuickAddBoard = () => mountBoard({
+        rpc: {
+          skills_list: () => ({
+            skills: [makeSkill("plan-the-work", "project", "Plan the work")],
+          }),
+          quick_add: (input) => {
+            quickAddCalls.push(input as Record<string, unknown>);
+            return {
+              task: {
+                id: "task_1",
+                key: "TFT-1",
+                title: "Fix checkout",
+                status: input.status,
+                taskType: input.taskType ?? "task",
+              },
+              runs: [],
+            };
+          },
+        },
+        sdk: {
+          threads: {
+            list: async () => [
+              makeThreadListItem("thr_review", "Review thread"),
+              makeThreadListItem("thr_other", "Other thread"),
+            ],
+          },
+        },
+      });
+      slot = mountQuickAddBoard();
+      prompt = (await slot.findByLabelText("Task prompt")) as HTMLTextAreaElement;
+    });
+
+    it("filters skill suggestions from the task prompt", async () => {
+      fireEvent.change(prompt, { target: { value: "Check /plan" } });
+
+      expect(await slot.findByRole("option", { name: /\/plan-the-work/ })).toBeTruthy();
+    });
+
+    it("filters thread suggestions by title", async () => {
+      fireEvent.change(prompt, { target: { value: "Check @rev" } });
+
+      expect(await slot.findByRole("option", { name: /@Review thread/ })).toBeTruthy();
+      expect(slot.queryByRole("option", { name: /@Other thread/ })).toBeNull();
+    });
+
+    it("allows Enter to insert a newline without creating a task", () => {
+      fireEvent.change(prompt, { target: { value: "First line" } });
+
+      const notPrevented = fireEvent.keyDown(prompt, { key: "Enter" });
+
+      expect(notPrevented).toBe(true);
+      expect(quickAddCalls).toHaveLength(0);
+    });
+
+    describe("when a skill is selected", () => {
+      beforeEach(async () => {
+        fireEvent.change(prompt, { target: { value: "Check /plan" } });
+        const option = await slot.findByRole("option", { name: /\/plan-the-work/ });
+        fireEvent.pointerDown(option);
+        await slot.findByRole("button", { name: "Remove skill plan-the-work" });
+      });
+
+      it("inserts the skill token", () => {
+        expect(prompt.value).toBe("Check /plan-the-work ");
+      });
+
+      it("submits the skill resource metadata", async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+        expect(quickAddCalls[0]).toMatchObject({
+          prompt: {
+            text: "Check /plan-the-work ",
+            mentions: [
+              {
+                start: 6,
+                end: 6 + "/plan-the-work".length,
+                resource: {
+                  kind: "command",
+                  source: "skill",
+                  trigger: "/",
+                  name: "plan-the-work",
+                  origin: "project",
+                  label: "plan-the-work",
+                  argumentHint: null,
+                },
+              },
+            ],
+          },
+        });
+      });
+    });
+
+    describe("when a thread is selected", () => {
+      beforeEach(async () => {
+        fireEvent.change(prompt, { target: { value: "Check @rev" } });
+        const option = await slot.findByRole("option", { name: /@Review thread/ });
+        fireEvent.pointerDown(option);
+        await slot.findByRole("button", { name: "Remove thread Review thread" });
+      });
+
+      it("inserts the serialized thread token", () => {
+        expect(prompt.value).toBe("Check @thread:thr_review ");
+      });
+
+      it("displays the thread name on its mention chip", () => {
+        const removeButton = slot.getByRole("button", { name: "Remove thread Review thread" });
+
+        expect(removeButton.parentElement?.textContent).toBe("@Review thread×");
+      });
+
+      it("displays the thread name inline without changing the raw value", () => {
+        const inline = slot.getByText("@Review thread", {
+          selector: "[data-inline-thread-mention]",
+        });
+
+        expect(inline.getAttribute("data-inline-thread-mention")).toBe("thr_review");
+        expect(inline.previousSibling?.textContent).toBe("@thread:thr_review");
+        expect(prompt.value).toBe("Check @thread:thr_review ");
+        expect(prompt.style.color).toBe("transparent");
+        expect(prompt.style.backgroundColor).toBe("transparent");
+      });
+
+      it("synchronizes the inline display scroll position", () => {
+        const overlay = slot
+          .getByText("@Review thread", { selector: "[data-inline-thread-mention]" })
+          .closest("[data-mention-overlay]") as HTMLDivElement;
+        prompt.scrollTop = 24;
+        prompt.scrollLeft = 4;
+
+        fireEvent.scroll(prompt);
+
+        expect(overlay.scrollTop).toBe(24);
+        expect(overlay.scrollLeft).toBe(4);
+      });
+
+      it("submits the thread resource metadata", async () => {
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+        expect(quickAddCalls[0]).toMatchObject({
+          prompt: {
+            text: "Check @thread:thr_review ",
+            mentions: [
+              {
+                start: 6,
+                end: 6 + "@thread:thr_review".length,
+                resource: {
+                  kind: "thread",
+                  threadId: "thr_review",
+                  projectId: "proj_1",
+                  label: "Review thread",
+                },
+              },
+            ],
+          },
+        });
+      });
+
+      it("removes the thread mention with its chip", () => {
+        fireEvent.click(slot.getByRole("button", { name: "Remove thread Review thread" }));
+
+        expect(slot.queryByRole("button", { name: "Remove thread Review thread" })).toBeNull();
+        expect(prompt.value).toBe("Check  ");
+      });
+
+      describe("when returning to the page", () => {
+        beforeEach(async () => {
+          slot.lifecycle.unmount();
+          slots = slots.filter((entry) => entry !== slot);
+          slot = mountQuickAddBoard();
+          prompt = (await slot.findByLabelText("Task prompt")) as HTMLTextAreaElement;
+        });
+
+        it("restores the prompt text", () => {
+          expect(prompt.value).toBe("Check @thread:thr_review ");
+        });
+
+        it("restores the thread mention chip", () => {
+          expect(slot.getByRole("button", { name: "Remove thread Review thread" })).toBeTruthy();
+        });
+
+        it("restores the inline thread name", () => {
+          expect(
+            slot.getByText("@Review thread", { selector: "[data-inline-thread-mention]" }),
+          ).toBeTruthy();
+        });
+
+        it("submits the restored thread metadata", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+          await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+          expect(quickAddCalls[0]).toMatchObject({
+            prompt: {
+              text: "Check @thread:thr_review ",
+              mentions: [
+                {
+                  resource: {
+                    kind: "thread",
+                    threadId: "thr_review",
+                    projectId: "proj_1",
+                    label: "Review thread",
+                  },
+                },
+              ],
+            },
+          });
+        });
+      });
+    });
+
+    it("uses Enter to select a thread instead of submitting the task", async () => {
+      fireEvent.change(prompt, { target: { value: "Check @rev" } });
+      await slot.findByRole("listbox", { name: "Thread suggestions" });
+
+      fireEvent.keyDown(prompt, { key: "Enter" });
+
+      expect(prompt.value).toBe("Check @thread:thr_review ");
+      expect(quickAddCalls).toHaveLength(0);
     });
   });
 
@@ -579,7 +819,7 @@ describe("Thin Factory page", () => {
         it("sends the selected task type and matching trigger", () => {
           expect(quickAddCalls[0]).toEqual({
             projectId: "proj_1",
-            prompt: "Crash on checkout",
+            prompt: { text: "Crash on checkout", mentions: [] },
             status: "todo",
             taskType: "bug",
             triggerIds: ["bug-fix"],

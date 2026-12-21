@@ -1,5 +1,12 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isTaskType, type BoardRun, type TaskStatus, type TaskType } from "../shared/model";
+import {
+  isTaskType,
+  type BoardRun,
+  type PromptMention,
+  type TaskStatus,
+  type TaskType,
+} from "../shared/model";
+import { promptMentionSchema } from "./contract";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -47,6 +54,10 @@ const MIGRATIONS = [
     task_id TEXT PRIMARY KEY,
     task_type TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS task_prompt_mentions (
+    task_id TEXT PRIMARY KEY,
+    mentions_json TEXT NOT NULL
+  )`,
 ];
 
 interface RunRow {
@@ -83,6 +94,8 @@ export interface TaskStore {
   getTaskType(taskId: string): TaskType | null;
   setTaskType(taskId: string, taskType: TaskType): void;
   loadTaskTypes(): Map<string, TaskType>;
+  getTaskPromptMentions(taskId: string): PromptMention[];
+  setTaskPromptMentions(taskId: string, mentions: readonly PromptMention[]): void;
 }
 
 function createStore(db: Db): TaskStore {
@@ -226,6 +239,24 @@ function createStore(db: Db): TaskStore {
         if (isTaskType(row.task_type)) types.set(row.task_id, row.task_type);
       }
       return types;
+    },
+    getTaskPromptMentions(taskId) {
+      const row = db
+        .prepare("SELECT mentions_json FROM task_prompt_mentions WHERE task_id = ?")
+        .get(taskId) as { mentions_json: string } | undefined;
+      if (row === undefined) return [];
+      try {
+        const parsed = promptMentionSchema.array().safeParse(JSON.parse(row.mentions_json));
+        return parsed.success ? parsed.data.filter((mention) => mention.start < mention.end) : [];
+      } catch {
+        return [];
+      }
+    },
+    setTaskPromptMentions(taskId, mentions) {
+      db.prepare(
+        `INSERT INTO task_prompt_mentions (task_id, mentions_json) VALUES (?, ?)
+        ON CONFLICT(task_id) DO UPDATE SET mentions_json = excluded.mentions_json`,
+      ).run(taskId, JSON.stringify(mentions));
     },
   };
 }

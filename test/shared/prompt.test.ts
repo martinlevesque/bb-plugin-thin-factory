@@ -1,15 +1,18 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   addSkillMention,
+  addThreadMention,
   buildThreadTitle,
   findSkillQuery,
+  findThreadQuery,
   promptPreview,
   reconcilePromptMentions,
   removeSkillMention,
+  removeThreadMention,
   taskTitleFromPrompt,
   triggerDisplayName,
 } from "../../shared/prompt";
-import { makeSkill, makeTrigger } from "../fixtures";
+import { makeSkill, makeThread, makeTrigger } from "../fixtures";
 
 function makeTwoMentionPrompt() {
   const first = addSkillMention(
@@ -81,10 +84,11 @@ describe("skill mentions", () => {
       });
 
       it("tracks both mentions in order", () => {
-        expect(secondPrompt.mentions.map((mention) => mention.resource.name)).toEqual([
-          "plan-the-work",
-          "review",
-        ]);
+        expect(
+          secondPrompt.mentions.map((mention) =>
+            mention.resource.kind === "command" ? mention.resource.name : mention.resource.label,
+          ),
+        ).toEqual(["plan-the-work", "review"]);
       });
     });
   });
@@ -153,10 +157,11 @@ describe("skill mentions", () => {
 
       const result = addSkillMention(draft, makeSkill("review", "project"), query);
 
-      expect(result.mentions.map((mention) => mention.resource.origin)).toEqual([
-        "project",
-        "user",
-      ]);
+      expect(
+        result.mentions.map((mention) =>
+          mention.resource.kind === "command" ? mention.resource.origin : undefined,
+        ),
+      ).toEqual(["project", "user"]);
     });
 
     it("uses the selected origin when replacing an existing mention", () => {
@@ -165,7 +170,7 @@ describe("skill mentions", () => {
       const result = addSkillMention(existing, makeSkill("review", "project"), query);
 
       expect(result.mentions).toHaveLength(1);
-      expect(result.mentions[0]!.resource.origin).toBe("project");
+      expect(result.mentions[0]!.resource).toMatchObject({ origin: "project" });
     });
   });
 
@@ -209,8 +214,20 @@ describe("skill mentions", () => {
       });
 
       it("keeps the remaining mention", () => {
-        expect(removed.mentions.map((mention) => mention.resource.name)).toEqual(["review"]);
+        expect(
+          removed.mentions.map((mention) =>
+            mention.resource.kind === "command" ? mention.resource.name : mention.resource.label,
+          ),
+        ).toEqual(["review"]);
       });
+    });
+
+    it("keeps a skill mention before colon punctuation", () => {
+      const text = "Please /plan-the-work: next";
+      const mentions = reconcilePromptMentions(text, twoMentions.mentions.slice(0, 1));
+
+      expect(mentions).toHaveLength(1);
+      expect(text.slice(mentions[0]!.start, mentions[0]!.end)).toBe("/plan-the-work");
     });
 
     describe("when the tokens are deleted from the text", () => {
@@ -223,6 +240,103 @@ describe("skill mentions", () => {
       it("drops the deleted mentions", () => {
         expect(deleted).toEqual([]);
       });
+    });
+  });
+});
+
+describe("thread mentions", () => {
+  describe("adding a thread mention", () => {
+    let prompt: ReturnType<typeof addThreadMention>;
+
+    beforeEach(() => {
+      prompt = addThreadMention(
+        { text: "", mentions: [] },
+        makeThread("thr_review", "Review thread", "proj_2"),
+      );
+    });
+
+    it("inserts the serialized thread token with a trailing space", () => {
+      expect(prompt.text).toBe("@thread:thr_review ");
+    });
+
+    it("records the thread resource and range", () => {
+      expect(prompt.mentions).toEqual([
+        {
+          start: 0,
+          end: "@thread:thr_review".length,
+          resource: {
+            kind: "thread",
+            threadId: "thr_review",
+            projectId: "proj_2",
+            label: "Review thread",
+          },
+        },
+      ]);
+    });
+  });
+
+  describe("finding a thread query", () => {
+    it("returns the query and replacement range at the caret", () => {
+      const text = "Check @rev next";
+      const caret = text.indexOf("@rev") + "@rev".length;
+
+      expect(findThreadQuery(text, caret)).toEqual({ start: 6, end: 10, query: "rev" });
+    });
+
+    it("ignores an at sign within an email address", () => {
+      expect(findThreadQuery("mail@example.com", "mail@example.com".length)).toBeNull();
+    });
+  });
+
+  describe("replacing a thread query", () => {
+    let result: ReturnType<typeof addThreadMention>;
+
+    beforeEach(() => {
+      const draft = { text: "Please @rev next", mentions: [] };
+      const query = findThreadQuery(draft.text, "Please @rev".length)!;
+      result = addThreadMention(draft, makeThread("thr_review", "Review thread"), query);
+    });
+
+    it("replaces the query with the serialized thread token", () => {
+      expect(result.text).toBe("Please @thread:thr_review next");
+    });
+
+    it("anchors the mention to the inserted token", () => {
+      const mention = result.mentions[0]!;
+      expect(result.text.slice(mention.start, mention.end)).toBe("@thread:thr_review");
+    });
+  });
+
+  describe("with a skill mention", () => {
+    let combined: ReturnType<typeof addThreadMention>;
+
+    beforeEach(() => {
+      const withSkill = addSkillMention(
+        { text: "", mentions: [] },
+        makeSkill("plan-the-work", "project"),
+      );
+      combined = addThreadMention(withSkill, makeThread("thr_review", "Review thread"));
+    });
+
+    it("reconciles both mention kinds after surrounding text changes", () => {
+      const text = `Please ${combined.text}`;
+      const mentions = reconcilePromptMentions(text, combined.mentions);
+
+      expect(mentions.map((mention) => text.slice(mention.start, mention.end))).toEqual([
+        "/plan-the-work",
+        "@thread:thr_review",
+      ]);
+    });
+
+    it("removes only the thread mention", () => {
+      const text = `Please ${combined.text}`;
+      const mentions = reconcilePromptMentions(text, combined.mentions);
+      const threadMention = mentions.find((mention) => mention.resource.kind === "thread")!;
+      const removed = removeThreadMention({ text, mentions }, threadMention);
+
+      expect(removed.text).toBe("Please /plan-the-work  ");
+      expect(removed.mentions).toHaveLength(1);
+      expect(removed.mentions[0]!.resource.kind).toBe("command");
     });
   });
 });

@@ -1,4 +1,11 @@
-import type { PromptDraft, PromptMention, SkillOption, Trigger } from "./model";
+import type {
+  PromptDraft,
+  PromptMention,
+  PromptMentionResource,
+  SkillOption,
+  ThreadOption,
+  Trigger,
+} from "./model";
 import { clipText } from "./util";
 
 const MAX_TITLE_LENGTH = 120;
@@ -69,18 +76,35 @@ export function createTriggerId(): string {
   return `trigger-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function isTokenBoundary(text: string, start: number, end: number): boolean {
+function isTokenBoundary(
+  text: string,
+  start: number,
+  end: number,
+  kind: PromptMentionResource["kind"],
+): boolean {
   const before = start === 0 ? undefined : text[start - 1];
   const after = text[end];
+  const beforePattern = kind === "thread" ? /[A-Za-z0-9_/@\\]/ : /[A-Za-z0-9_/\\]/;
+  const afterPattern = kind === "thread" ? /[A-Za-z0-9_:-]/ : /[A-Za-z0-9_-]/;
   return (
-    (before === undefined || !/[A-Za-z0-9_/\\]/.test(before)) &&
-    (after === undefined || !/[A-Za-z0-9_-]/.test(after))
+    (before === undefined || !beforePattern.test(before)) &&
+    (after === undefined || !afterPattern.test(after))
   );
 }
 
+export function promptMentionToken(resource: PromptMentionResource): string {
+  return resource.kind === "thread"
+    ? `@thread:${resource.threadId}`
+    : `${resource.trigger}${resource.name}`;
+}
+
+export function promptMentionDisplayText(resource: PromptMentionResource): string {
+  return resource.kind === "thread" ? `@${resource.label}` : promptMentionToken(resource);
+}
+
 /**
- * Re-anchor stored skill mentions to the current prompt text. Mentions created
- * by the picker are stored as resource metadata; when the person edits text
+ * Re-anchor stored mentions to the current prompt text. Mentions created by
+ * the picker are stored as resource metadata; when the person edits text
  * before a token, the saved range must move with it, and deleting the token
  * drops the mention.
  */
@@ -90,14 +114,14 @@ export function reconcilePromptMentions(
 ): PromptMention[] {
   const result: PromptMention[] = [];
   for (const mention of mentions) {
-    const token = `${mention.resource.trigger}${mention.resource.name}`;
+    const token = promptMentionToken(mention.resource);
     let searchFrom = 0;
     while (searchFrom <= text.length) {
       const found = text.indexOf(token, searchFrom);
       if (found === -1) break;
       const end = found + token.length;
       const overlaps = result.some((existing) => found < existing.end && end > existing.start);
-      if (!overlaps && isTokenBoundary(text, found, end)) {
+      if (!overlaps && isTokenBoundary(text, found, end, mention.resource.kind)) {
         result.push({ start: found, end, resource: mention.resource });
         break;
       }
@@ -107,28 +131,54 @@ export function reconcilePromptMentions(
   return result.sort((a, b) => a.start - b.start);
 }
 
-export interface SkillQuery {
+export interface MentionQuery {
   start: number;
   end: number;
   query: string;
 }
 
-export function findSkillQuery(text: string, caret: number): SkillQuery | null {
+export type SkillQuery = MentionQuery;
+export type ThreadQuery = MentionQuery;
+
+function findQuery(
+  text: string,
+  caret: number,
+  pattern: RegExp,
+  queryCharacter: RegExp,
+): MentionQuery | null {
   if (!Number.isInteger(caret) || caret < 0 || caret > text.length) return null;
-  const match = /(?:^|[^A-Za-z0-9_/\\])(\/[A-Za-z0-9_-]*)$/.exec(text.slice(0, caret));
+  const match = pattern.exec(text.slice(0, caret));
   const token = match?.[1];
   if (token === undefined) return null;
   let end = caret;
-  while (end < text.length && /[A-Za-z0-9_-]/.test(text[end]!)) end += 1;
+  while (end < text.length && queryCharacter.test(text[end]!)) end += 1;
   return { start: caret - token.length, end, query: token.slice(1) };
 }
 
-export function addSkillMention(
+export function findSkillQuery(text: string, caret: number): SkillQuery | null {
+  return findQuery(
+    text,
+    caret,
+    /(?:^|[^A-Za-z0-9_/\\])(\/[A-Za-z0-9_-]*)$/,
+    /[A-Za-z0-9_-]/,
+  );
+}
+
+export function findThreadQuery(text: string, caret: number): ThreadQuery | null {
+  return findQuery(
+    text,
+    caret,
+    /(?:^|[^A-Za-z0-9_/@\\])(@[A-Za-z0-9_:-]*)$/,
+    /[A-Za-z0-9_:-]/,
+  );
+}
+
+function addMention(
   draft: PromptDraft,
-  skill: SkillOption,
+  token: string,
+  resource: PromptMentionResource,
   range?: Pick<PromptMention, "start" | "end">,
 ): PromptDraft {
-  const token = `/${skill.name}`;
   const replaceStart = range?.start ?? draft.text.length;
   const replaceEnd = range?.end ?? replaceStart;
   const before = draft.text.slice(0, replaceStart);
@@ -141,15 +191,7 @@ export function addSkillMention(
   const mention: PromptMention = {
     start,
     end: start + token.length,
-    resource: {
-      kind: "command",
-      source: "skill",
-      trigger: "/",
-      name: skill.name,
-      origin: skill.origin,
-      label: skill.name,
-      argumentHint: null,
-    },
+    resource,
   };
   const existingMentions = reconcilePromptMentions(draft.text, draft.mentions).filter(
     (entry) => entry.end <= replaceStart || entry.start >= replaceEnd,
@@ -158,8 +200,55 @@ export function addSkillMention(
   return { text, mentions: reconcilePromptMentions(text, mentions) };
 }
 
-export function removeSkillMention(draft: PromptDraft, mention: PromptMention): PromptDraft {
+export function addSkillMention(
+  draft: PromptDraft,
+  skill: SkillOption,
+  range?: Pick<PromptMention, "start" | "end">,
+): PromptDraft {
+  return addMention(
+    draft,
+    `/${skill.name}`,
+    {
+      kind: "command",
+      source: "skill",
+      trigger: "/",
+      name: skill.name,
+      origin: skill.origin,
+      label: skill.name,
+      argumentHint: null,
+    },
+    range,
+  );
+}
+
+export function addThreadMention(
+  draft: PromptDraft,
+  thread: ThreadOption,
+  range?: Pick<PromptMention, "start" | "end">,
+): PromptDraft {
+  return addMention(
+    draft,
+    `@thread:${thread.id}`,
+    {
+      kind: "thread",
+      threadId: thread.id,
+      projectId: thread.projectId,
+      label: thread.label,
+    },
+    range,
+  );
+}
+
+export function removePromptMention(draft: PromptDraft, mention: PromptMention): PromptDraft {
   const text = draft.text.slice(0, mention.start) + draft.text.slice(mention.end);
   const mentions = draft.mentions.filter((entry) => entry.resource !== mention.resource);
   return { text, mentions: reconcilePromptMentions(text, mentions) };
+}
+
+export function removeSkillMention(draft: PromptDraft, mention: PromptMention): PromptDraft {
+  return removePromptMention(draft, mention);
+}
+
+export function removeThreadMention(draft: PromptDraft, mention: PromptMention): PromptDraft {
+  return removePromptMention(draft, mention);
 }

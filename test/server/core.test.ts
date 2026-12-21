@@ -3,6 +3,7 @@ import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/te
 import { createCore } from "../../server/core";
 import {
   TASK_STATUSES,
+  type PromptDraft,
   type SkillOption,
   type TaskStatus,
   type ThinFactoryConfig,
@@ -293,6 +294,38 @@ function makeTodoTriggersConfig() {
       ],
     },
   });
+}
+
+function makeMentionedQuickAddPrompt(): PromptDraft {
+  const text = "Fix checkout\nRead /review and @thread:thr_source";
+  return {
+    text,
+    mentions: [
+      {
+        start: text.indexOf("/review"),
+        end: text.indexOf("/review") + "/review".length,
+        resource: {
+          kind: "command",
+          source: "skill",
+          trigger: "/",
+          name: "review",
+          origin: "user",
+          label: "review",
+          argumentHint: null,
+        },
+      },
+      {
+        start: text.indexOf("@thread:thr_source"),
+        end: text.indexOf("@thread:thr_source") + "@thread:thr_source".length,
+        resource: {
+          kind: "thread",
+          threadId: "thr_source",
+          projectId: "proj_1",
+          label: "Source thread",
+        },
+      },
+    ],
+  };
 }
 
 describe("reconcile", () => {
@@ -1019,6 +1052,83 @@ describe("quickAdd", () => {
           expect(after).toMatchObject({ transitions: 0, runs: [] });
           expect(ctx.spawnCalls).toHaveLength(1);
         });
+      });
+    });
+  });
+
+  describe("prompt mentions", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({ config: makeTodoTriggersConfig() });
+      await ctx.core.reconcile();
+    });
+
+    describe("when quick-add starts a trigger immediately", () => {
+      beforeEach(async () => {
+        await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: makeMentionedQuickAddPrompt(),
+          status: "todo",
+          triggerIds: ["s2"],
+        });
+      });
+
+      it("stores the prompt text as the task description", () => {
+        expect(ctx.createInputs[0]).toMatchObject({
+          description: makeMentionedQuickAddPrompt().text,
+        });
+      });
+
+      it("offsets skill and thread mentions into the task context", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{
+          text: string;
+          mentions: Array<{
+            start: number;
+            end: number;
+            resource: Record<string, unknown>;
+          }>;
+        }>;
+        const body = input[0]!;
+        const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+        const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+
+        expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+        expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
+        expect(thread.resource).toEqual({
+          kind: "thread",
+          threadId: "thr_source",
+          projectId: "proj_1",
+          label: "Source thread",
+        });
+      });
+    });
+
+    describe("when a later status transition starts a trigger", () => {
+      let taskId: string;
+
+      beforeEach(async () => {
+        const created = await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: makeMentionedQuickAddPrompt(),
+          status: "backlog",
+          triggerIds: [],
+        });
+        taskId = created.task.id;
+        await ctx.core.moveTask({ taskId, status: "todo" });
+      });
+
+      it("reuses the stored task mentions", () => {
+        const input = ctx.spawnCalls[0]!.input as Array<{
+          text: string;
+          mentions: Array<{ start: number; end: number; resource: Record<string, unknown> }>;
+        }>;
+        const body = input[0]!;
+        const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+        const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+
+        expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+        expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
       });
     });
   });

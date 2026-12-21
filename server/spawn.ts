@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { BoardRun, ThinFactoryConfig, Trigger } from "../shared/model";
-import { buildThreadTitle, triggerDisplayName } from "../shared/prompt";
+import type { BoardRun, PromptMention, ThinFactoryConfig, Trigger } from "../shared/model";
+import {
+  buildThreadTitle,
+  reconcilePromptMentions,
+  triggerDisplayName,
+} from "../shared/prompt";
 import { errorMessage } from "../shared/util";
 import type { TaskStore } from "./store";
 import type { TasksClient, TasksTask } from "./tasks";
@@ -107,6 +111,7 @@ export interface SpawnTriggerArgs {
   config: Pick<ThinFactoryConfig, "defaults">;
   bbProjectId: string;
   task: TasksTask;
+  taskMentions?: readonly PromptMention[];
   trigger: Trigger;
   now?: () => number;
 }
@@ -123,8 +128,15 @@ export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
 
   try {
     const promptText = trigger.prompt.text.trimEnd();
+    const taskDescription = task.description.trim();
     const taskContext = buildTaskContext(task);
     const body = `${promptText}\n\n${taskContext}`;
+    const taskDescriptionStart =
+      taskDescription === ""
+        ? 0
+        : promptText.length + 2 + `Task ${task.key} — ${task.title}`.length + 2;
+    const triggerMentions = reconcilePromptMentions(promptText, trigger.prompt.mentions);
+    const taskMentions = reconcilePromptMentions(taskDescription, args.taskMentions ?? []);
     const hostId = await resolveProjectHostId(bb, bbProjectId);
     const planLaunch =
       trigger.mode === "plan"
@@ -178,9 +190,14 @@ export async function spawnTrigger(args: SpawnTriggerArgs): Promise<BoardRun> {
                   },
                 ]
               : []),
-            ...trigger.prompt.mentions.map((mention) => ({
+            ...triggerMentions.map((mention) => ({
               start: mention.start + prefixLength,
               end: mention.end + prefixLength,
+              resource: { ...mention.resource },
+            })),
+            ...taskMentions.map((mention) => ({
+              start: mention.start + prefixLength + taskDescriptionStart,
+              end: mention.end + prefixLength + taskDescriptionStart,
               resource: { ...mention.resource },
             })),
           ],
