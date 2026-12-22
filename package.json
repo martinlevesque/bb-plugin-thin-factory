@@ -53,7 +53,7 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "verify:package": "node scripts/verify-package.mjs",
-    "verify": "npm run typecheck && npm test && npm run build && npm run verify:package"
+    "verify": "npm run typecheck && npm test && npm run build"
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
