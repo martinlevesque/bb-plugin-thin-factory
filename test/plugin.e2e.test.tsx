@@ -62,6 +62,7 @@ describe("thin-factory plugin", () => {
           "skills_list",
           "board_get",
           "quick_add",
+          "run_task",
           "move_task",
           "rename_task",
           "unarchive_task",

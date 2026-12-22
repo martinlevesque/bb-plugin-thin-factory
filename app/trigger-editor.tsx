@@ -1,23 +1,17 @@
 import {
   TASK_TYPES,
   THREAD_MODES,
-  TRIGGER_ENVIRONMENTS,
   type SkillOption,
   type TaskType,
   type ThreadMode,
   type Trigger,
-  type TriggerEnvironment,
 } from "../shared/model";
-import {
-  TASK_TYPE_COLORS,
-  TASK_TYPE_LABELS,
-  THREAD_MODE_LABELS,
-  TRIGGER_ENVIRONMENT_LABELS,
-} from "./labels";
+import { TASK_TYPE_COLORS, TASK_TYPE_LABELS, THREAD_MODE_LABELS } from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
 import { MentionChips } from "./components/mention-chips";
 import { SkillMentionTextarea } from "./components/skill-mention-textarea";
 import { TaskTypeGlyph } from "./components/task-type";
+import { ThreadEnvironmentSelect } from "./components/thread-environment-select";
 
 export function TriggerEditor({
   statusLabel,
@@ -60,23 +54,12 @@ export function TriggerEditor({
         </select>
         <label className="inline-flex items-center gap-1 text-xs text-muted-foreground">
           Environment:
-          <select
-            aria-label={`${statusLabel} trigger ${index + 1} environment`}
+          <ThreadEnvironmentSelect
+            ariaLabel={`${statusLabel} trigger ${index + 1} environment`}
             value={trigger.environment}
-            onChange={(event) =>
-              onChange({
-                ...trigger,
-                environment: event.target.value as TriggerEnvironment,
-              })
-            }
-            className={`${SELECT_CLASS} text-xs`}
-          >
-            {TRIGGER_ENVIRONMENTS.map((environment) => (
-              <option key={environment} value={environment}>
-                {TRIGGER_ENVIRONMENT_LABELS[environment]}
-              </option>
-            ))}
-          </select>
+            onChange={(environment) => onChange({ ...trigger, environment })}
+            className="text-xs"
+          />
         </label>
         <label className="inline-flex items-center gap-1 text-xs text-muted-foreground">
           Thread mode:

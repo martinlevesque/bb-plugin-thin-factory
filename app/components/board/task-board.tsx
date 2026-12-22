@@ -1,6 +1,7 @@
 import { useState, type DragEvent } from "react";
 import type { BoardData, BoardTask, TaskStatus, ThinFactoryConfig } from "../../../shared/model";
 import { STATUS_LABELS } from "../../labels";
+import type { RunTaskInput } from "../../use-board-state";
 import { TaskCard } from "./task-card";
 
 interface TaskBoardProps {
@@ -9,8 +10,10 @@ interface TaskBoardProps {
   enabledStatuses: TaskStatus[];
   loading: boolean;
   showArchived: boolean;
+  defaultsReady: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
@@ -21,8 +24,10 @@ export function TaskBoard({
   enabledStatuses,
   loading,
   showArchived,
+  defaultsReady,
   onMoveTask,
   onRenameTask,
+  onRunTask,
   onUnarchiveTask,
   onOpenThread,
 }: TaskBoardProps) {
@@ -105,9 +110,11 @@ export function TaskBoard({
                 archived
                 dragging={false}
                 movingDisabled
+                defaultsReady={defaultsReady}
                 onDragStart={setDraggedTaskId}
                 onDragEnd={clearDrag}
                 onRenameTask={onRenameTask}
+                onRunTask={onRunTask}
                 onUnarchiveTask={onUnarchiveTask}
                 onOpenThread={onOpenThread}
               />
@@ -152,9 +159,11 @@ export function TaskBoard({
                           archived={false}
                           dragging={draggedTaskId === task.id}
                           movingDisabled={movingTaskId !== null}
+                          defaultsReady={defaultsReady}
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
                           onRenameTask={onRenameTask}
+                          onRunTask={onRunTask}
                           onUnarchiveTask={onUnarchiveTask}
                           onOpenThread={onOpenThread}
                         />

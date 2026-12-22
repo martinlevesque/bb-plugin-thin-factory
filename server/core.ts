@@ -4,6 +4,8 @@ import { configSchema } from "./contract";
 import { spawnTrigger } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
+  DEFAULT_THREAD_MODE,
+  DEFAULT_TRIGGER_ENVIRONMENT,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_LIMIT_LABEL,
   defaultConfig,
@@ -23,8 +25,13 @@ import {
   type TaskType,
   type ThinFactoryConfig,
   type Trigger,
+  type TriggerEnvironment,
 } from "../shared/model";
-import { taskTitleFromPrompt } from "../shared/prompt";
+import {
+  createTriggerId,
+  reconcilePromptMentions,
+  taskTitleFromPrompt,
+} from "../shared/prompt";
 import { errorMessage } from "../shared/util";
 import { openStore } from "./store";
 import {
@@ -104,6 +111,13 @@ export interface QuickAddArgs {
   attachments?: QuickAddAttachment[];
 }
 
+export interface RunTaskArgs {
+  taskId: string;
+  name?: string;
+  environment?: TriggerEnvironment;
+  prompt: PromptDraft;
+}
+
 export interface MoveTaskArgs {
   taskId: string;
   status: TaskStatus;
@@ -127,6 +141,7 @@ export interface ReconcileResult {
 export interface ThinFactoryCore {
   reconcile(): Promise<ReconcileResult>;
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
+  runTask(input: RunTaskArgs): Promise<MutationResult>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
   renameTask(input: RenameTaskArgs): Promise<TaskSummary>;
   unarchiveTask(input: UnarchiveTaskArgs): Promise<TaskSummary>;
@@ -500,6 +515,67 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       };
     });
 
+  const runTask = (input: RunTaskArgs) =>
+    runExclusive(async (): Promise<MutationResult> => {
+      if (input.prompt.text.trim() === "") throw new Error("Write a run prompt first.");
+      const current = await tasks.getTask(input.taskId);
+      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (store.listArchivedTaskIds().has(current.id)) {
+        throw new Error("Unarchive the task before starting a run.");
+      }
+
+      const config = await readConfig();
+      if (!isDefaultsReady(config.defaults)) {
+        throw new Error(
+          "Choose a default provider and model in Settings before starting threads.",
+        );
+      }
+      const [bbProjectList, projectList] = await Promise.all([
+        listActiveBbProjects(),
+        tasks.listProjects(),
+      ]);
+      const project = projectList.find((entry) => entry.id === current.projectId);
+      const linkedBbProjectId = project?.linkedBbProjectId ?? null;
+      if (linkedBbProjectId === null) {
+        throw new Error("The task's Tasks project is not linked to a BB project.");
+      }
+      const bbProject = bbProjectList.find((entry) => entry.id === linkedBbProjectId);
+      if (bbProject === undefined) {
+        throw new Error(`Project not found: ${linkedBbProjectId}`);
+      }
+      const linkedTrackers = groupTrackersByBbProject(projectList).get(bbProject.id) ?? [];
+      if (linkedTrackers.length > 1) {
+        throw new Error(duplicateTrackerMessage(linkedTrackers));
+      }
+
+      const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
+      const trigger: Trigger = {
+        id: createTriggerId(),
+        name: input.name?.trim() ?? "",
+        taskType,
+        environment: input.environment ?? DEFAULT_TRIGGER_ENVIRONMENT,
+        mode: DEFAULT_THREAD_MODE,
+        prompt: {
+          text: input.prompt.text,
+          mentions: reconcilePromptMentions(input.prompt.text, input.prompt.mentions),
+        },
+        firstEntryOnly: false,
+      };
+      const run = await spawnTrigger({
+        bb,
+        tasks,
+        store,
+        config,
+        bbProjectId: bbProject.id,
+        task: current,
+        taskMentions: store.getTaskPromptMentions(current.id),
+        trigger,
+        now,
+      });
+      bb.realtime.publish("board-changed", { projectId: bbProject.id });
+      return { task: summarizeTask(current, taskType), runs: [run] };
+    });
+
   const moveTask = (input: MoveTaskArgs) =>
     runExclusive(async (): Promise<MutationResult> => {
       const config = await readConfig();
@@ -745,6 +821,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   return {
     reconcile,
     quickAdd,
+    runTask,
     moveTask,
     renameTask,
     unarchiveTask,
