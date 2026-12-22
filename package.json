@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-thin-factory",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Turn tasks into agent runs with status-based triggers, reusable prompts, and a Kanban board that keeps every worker thread in view.",
   "license": "MIT",
   "repository": {
