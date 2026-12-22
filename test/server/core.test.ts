@@ -1,9 +1,12 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
 import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_LIMIT_LABEL,
   TASK_STATUSES,
   type PromptDraft,
+  type QuickAddAttachment,
   type SkillOption,
   type TaskStatus,
   type ThinFactoryConfig,
@@ -31,6 +34,7 @@ type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
 
 const DUPLICATE_LINK_ERROR =
   "This BB project has multiple linked Tasks projects: Darkknight (DAR), Default (DEF). Unlink all but one in Tasks.";
+const TASKS_ATTACHMENT_UPLOAD_PATH = "/api/v1/plugins/tasks/http/attachments/upload";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
 const ARCHIVE_TEST_START = Date.UTC(2026, 0, 1);
@@ -47,6 +51,7 @@ let hosts: FakePluginHost[] = [];
 afterEach(async () => {
   for (const host of hosts) await host.harness.lifecycle.dispose();
   hosts = [];
+  vi.unstubAllGlobals();
 });
 
 interface Control {
@@ -54,197 +59,336 @@ interface Control {
   failAttach: boolean;
   failListProjects: unknown;
   failListAll: unknown;
+  failUpload: ((fileName: string) => Error | null) | null;
 }
 
-async function setup(
-  options: {
-    config?: ThinFactoryConfig;
-    bbProjects?: FakeBbProject[];
-    projects?: TasksProject[];
-    tasks?: TasksTask[];
-    planProviders?: string[];
-    planSessionProviders?: string[];
-    now?: () => number;
-  } = {},
-) {
-  const bbProjects = options.bbProjects ? [...options.bbProjects] : [makeBbProject()];
-  const projects = options.projects ? [...options.projects] : [makeProject()];
-  let taskList = options.tasks ? [...options.tasks] : [];
-  const attachCalls: Array<{ taskId: string; threadId: string }> = [];
-  const createProjectInputs: Array<Record<string, unknown>> = [];
-  const createInputs: Array<Record<string, unknown>> = [];
-  const updateInputs: Array<Record<string, unknown>> = [];
-  const spawnCalls: Array<Record<string, unknown>> = [];
-  const rpcCalls: Array<{ method: string; input: Record<string, unknown> }> = [];
-  const control: Control = {
-    failSpawn: null,
-    failAttach: false,
-    failListProjects: null,
-    failListAll: null,
-  };
-  const planProviders = new Set(options.planProviders ?? ["codex"]);
-  const planSessionProviders = new Set(options.planSessionProviders ?? []);
+interface ProjectAttachmentFixture {
+  projectId: string;
+  path: string;
+  bytes: Uint8Array;
+  mimeType: string;
+}
 
-  const host = createFakePluginHost({
-    pluginId: "thin-factory",
-    sdk: {
-      projects: {
-        list: async () => bbProjects,
-      },
-      providers: {
-        list: async () => [
+interface UploadCall {
+  taskId: string;
+  fileName: string;
+  mime: string;
+  token: string | null;
+  bytes: Uint8Array;
+}
+
+interface SetupOptions {
+  config?: ThinFactoryConfig;
+  bbProjects?: FakeBbProject[];
+  projects?: TasksProject[];
+  tasks?: TasksTask[];
+  attachments?: ProjectAttachmentFixture[];
+  planProviders?: string[];
+  planSessionProviders?: string[];
+  now?: () => number;
+}
+
+interface TasksTestState {
+  control: Control;
+  projects: TasksProject[];
+  tasks: TasksTask[];
+  rpcCalls: Array<{ method: string; input: Record<string, unknown> }>;
+  createProjectInputs: Array<Record<string, unknown>>;
+  createInputs: Array<Record<string, unknown>>;
+  updateInputs: Array<Record<string, unknown>>;
+  attachCalls: Array<{ taskId: string; threadId: string }>;
+}
+
+function makePlanProvider(id: string, supportsPlan: boolean) {
+  return {
+    id,
+    composerActions: supportsPlan
+      ? [{ kind: "plan", command: { trigger: "/", name: "plan", trailingText: " " } }]
+      : [],
+  };
+}
+
+function makeProvidersSdk(
+  planProviders: ReadonlySet<string>,
+  planSessionProviders: ReadonlySet<string>,
+) {
+  return {
+    list: async () => [
+      makePlanProvider("codex", planProviders.has("codex")),
+      makePlanProvider("opencode", planProviders.has("opencode")),
+    ],
+    models: async (args?: { providerId?: unknown; selectedModel?: unknown }) => {
+      const providerId = String(args?.providerId ?? "");
+      const model = String(args?.selectedModel ?? "gpt-5");
+      return {
+        models: [
           {
-            id: "codex",
-            composerActions: planProviders.has("codex")
+            id: model,
+            model,
+            sessionOptions: planSessionProviders.has(providerId)
               ? [
                   {
-                    kind: "plan",
-                    command: { trigger: "/", name: "plan", trailingText: " " },
-                  },
-                ]
-              : [],
-          },
-          {
-            id: "opencode",
-            composerActions: planProviders.has("opencode")
-              ? [
-                  {
-                    kind: "plan",
-                    command: { trigger: "/", name: "plan", trailingText: " " },
+                    id: "mode",
+                    label: "Session Mode",
+                    category: "mode",
+                    type: "select",
+                    value: "build",
+                    values: [
+                      { id: "build", label: "build" },
+                      { id: "plan", label: "plan" },
+                    ],
                   },
                 ]
               : [],
           },
         ],
-        models: async (args) => {
-          const providerId = String(args?.providerId ?? "");
-          const model = String(args?.selectedModel ?? "gpt-5");
-          return {
-            models: [
-              {
-                id: model,
-                model,
-                sessionOptions: planSessionProviders.has(providerId)
-                  ? [
-                      {
-                        id: "mode",
-                        label: "Session Mode",
-                        category: "mode",
-                        type: "select",
-                        value: "build",
-                        values: [
-                          { id: "build", label: "build" },
-                          { id: "plan", label: "plan" },
-                        ],
-                      },
-                    ]
-                  : [],
-              },
-            ],
-            selectedOnlyModels: [],
-          };
-        },
+        selectedOnlyModels: [],
+      };
+    },
+  };
+}
+
+function makeAttachmentReader(files: readonly ProjectAttachmentFixture[]) {
+  return async (args: { projectId: string; path: string }) => {
+    const found = files.find(
+      (entry) => entry.projectId === args.projectId && entry.path === args.path,
+    );
+    if (found === undefined) throw new Error("attachment not found");
+    return {
+      bytes: found.bytes,
+      mimeType: found.mimeType,
+      sizeBytes: found.bytes.byteLength,
+    };
+  };
+}
+
+function createFakeProject(state: TasksTestState, input: Record<string, unknown>) {
+  state.createProjectInputs.push(input);
+  const project = makeProject({
+    id: `tp_auto_${state.createProjectInputs.length}`,
+    name: String(input.name),
+    prefix: String(input.prefix),
+    color: String(input.color),
+    folderId: input.folderId as string | null,
+    linkedBbProjectId: input.linkedBbProjectId as string | null,
+  });
+  state.projects.push(project);
+  return { project };
+}
+
+function createFakeTask(state: TasksTestState, input: Record<string, unknown>) {
+  state.createInputs.push(input);
+  const project = state.projects.find((entry) => entry.id === input.projectId);
+  if (project === undefined) {
+    return {
+      ok: false,
+      error: { code: "project_not_found", message: "Project not found" },
+    };
+  }
+  const number = project.nextTaskNumber;
+  project.nextTaskNumber += 1;
+  const stamp = `2026-01-01T00:00:${String(number).padStart(2, "0")}.000Z`;
+  const task = makeTask({
+    id: `task_${number}`,
+    projectId: project.id,
+    number,
+    key: `${project.prefix}-${number}`,
+    title: String(input.title),
+    description: String(input.description ?? ""),
+    status: input.status as TaskStatus,
+    position: number,
+    createdAt: stamp,
+    updatedAt: stamp,
+  });
+  state.tasks.push(task);
+  return { ok: true, task };
+}
+
+function updateFakeTask(state: TasksTestState, input: Record<string, unknown>) {
+  state.updateInputs.push(input);
+  const existing = state.tasks.find((task) => task.id === input.taskId);
+  if (existing === undefined) {
+    return {
+      ok: false,
+      error: { code: "task_not_found", message: "Task not found" },
+    };
+  }
+  const updated: TasksTask = {
+    ...existing,
+    ...(input.title === undefined ? {} : { title: String(input.title) }),
+    ...(input.status === undefined ? {} : { status: input.status as TaskStatus }),
+    updatedAt: "2026-01-02T00:00:00.000Z",
+  };
+  state.tasks = state.tasks.map((task) => (task.id === updated.id ? updated : task));
+  return { ok: true, task: updated };
+}
+
+function createTasksRpcHandler(state: TasksTestState) {
+  return async (method: string, input: Record<string, unknown>): Promise<unknown> => {
+    state.rpcCalls.push({ method, input });
+    if (method === "listProjects") {
+      if (state.control.failListProjects !== null) throw state.control.failListProjects;
+      return { projects: state.projects };
+    }
+    if (method === "createProject") return createFakeProject(state, input);
+    if (method === "listAllTasks") {
+      if (state.control.failListAll !== null) throw state.control.failListAll;
+      const projectId = input.projectId;
+      return {
+        tasks:
+          projectId === undefined
+            ? state.tasks
+            : state.tasks.filter((task) => task.projectId === projectId),
+      };
+    }
+    if (method === "getTask") {
+      return { task: state.tasks.find((task) => task.id === input.taskId) ?? null };
+    }
+    if (method === "createTask") return createFakeTask(state, input);
+    if (method === "updateTask") return updateFakeTask(state, input);
+    if (method === "taskThreadsAttach") {
+      if (state.control.failAttach) throw new Error("attach failed");
+      state.attachCalls.push({
+        taskId: String(input.taskId),
+        threadId: String(input.threadId),
+      });
+      return { threadId: String(input.threadId) };
+    }
+    throw new Error(`unexpected tasks rpc method: ${method}`);
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function requestBodyBytes(body: RequestInit["body"]): Uint8Array {
+  if (body instanceof Uint8Array) return new Uint8Array(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  return new Uint8Array();
+}
+
+function makeUploadFetch(
+  uploadCalls: UploadCall[],
+  events: string[],
+  control: Pick<Control, "failUpload">,
+) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method !== "POST" || url.pathname !== TASKS_ATTACHMENT_UPLOAD_PATH) {
+      throw new Error(`unexpected fetch: ${init?.method ?? "GET"} ${url.pathname}`);
+    }
+    const fileName = url.searchParams.get("fileName") ?? "";
+    const failure = control.failUpload?.(fileName);
+    if (failure) return jsonResponse({ error: failure.message }, 400);
+    const headers = new Headers(init?.headers);
+    uploadCalls.push({
+      taskId: url.searchParams.get("taskId") ?? "",
+      fileName,
+      mime: url.searchParams.get("mime") ?? "",
+      token: headers.get("x-bb-plugin-token"),
+      bytes: requestBodyBytes(init?.body),
+    });
+    events.push(`upload:${fileName}`);
+    const attachmentId = `att_${uploadCalls.length}`;
+    return jsonResponse(
+      {
+        attachmentId,
+        url: `/api/v1/plugins/tasks/http/attachments/download?attachmentId=${attachmentId}`,
       },
-      plugins: {
-        callRpc: async (args) => {
-          const input = (args.input ?? {}) as Record<string, unknown>;
-          rpcCalls.push({ method: args.method, input });
-          if (args.method === "listProjects") {
-            if (control.failListProjects !== null) throw control.failListProjects;
-            return { projects };
-          }
-          if (args.method === "createProject") {
-            createProjectInputs.push(input);
-            const project = makeProject({
-              id: `tp_auto_${createProjectInputs.length}`,
-              name: String(input.name),
-              prefix: String(input.prefix),
-              color: String(input.color),
-              folderId: input.folderId as string | null,
-              linkedBbProjectId: input.linkedBbProjectId as string | null,
-            });
-            projects.push(project);
-            return { project };
-          }
-          if (args.method === "listAllTasks") {
-            if (control.failListAll !== null) throw control.failListAll;
-            const projectId = input.projectId;
-            return {
-              tasks:
-                projectId === undefined
-                  ? taskList
-                  : taskList.filter((task) => task.projectId === projectId),
-            };
-          }
-          if (args.method === "getTask") {
-            return { task: taskList.find((task) => task.id === input.taskId) ?? null };
-          }
-          if (args.method === "createTask") {
-            createInputs.push(input);
-            const project = projects.find((entry) => entry.id === input.projectId);
-            if (project === undefined) {
-              return {
-                ok: false,
-                error: { code: "project_not_found", message: "Project not found" },
-              };
-            }
-            const number = project.nextTaskNumber;
-            project.nextTaskNumber += 1;
-            const stamp = `2026-01-01T00:00:${String(number).padStart(2, "0")}.000Z`;
-            const task = makeTask({
-              id: `task_${number}`,
-              projectId: project.id,
-              number,
-              key: `${project.prefix}-${number}`,
-              title: String(input.title),
-              description: String(input.description ?? ""),
-              status: input.status as TaskStatus,
-              position: number,
-              createdAt: stamp,
-              updatedAt: stamp,
-            });
-            taskList.push(task);
-            return { ok: true, task };
-          }
-          if (args.method === "updateTask") {
-            updateInputs.push(input);
-            const existing = taskList.find((task) => task.id === input.taskId);
-            if (existing === undefined) {
-              return {
-                ok: false,
-                error: { code: "task_not_found", message: "Task not found" },
-              };
-            }
-            const updated: TasksTask = {
-              ...existing,
-              ...(input.title === undefined ? {} : { title: String(input.title) }),
-              ...(input.status === undefined ? {} : { status: input.status as TaskStatus }),
-              updatedAt: "2026-01-02T00:00:00.000Z",
-            };
-            taskList = taskList.map((task) => (task.id === updated.id ? updated : task));
-            return { ok: true, task: updated };
-          }
-          if (args.method === "taskThreadsAttach") {
-            if (control.failAttach) throw new Error("attach failed");
-            attachCalls.push({
-              taskId: String(input.taskId),
-              threadId: String(input.threadId),
-            });
-            return { threadId: String(input.threadId) };
-          }
-          throw new Error(`unexpected tasks rpc method: ${args.method}`);
-        },
-      },
-      threads: {
-        spawn: async (args) => {
-          spawnCalls.push(args as unknown as Record<string, unknown>);
-          const failure = control.failSpawn?.(args);
-          if (failure) throw failure;
-          return { id: `thr_${spawnCalls.length}` };
-        },
+      201,
+    );
+  });
+}
+
+function createTestSdk(args: {
+  bbProjects: FakeBbProject[];
+  attachmentFiles: ProjectAttachmentFixture[];
+  planProviders: ReadonlySet<string>;
+  planSessionProviders: ReadonlySet<string>;
+  control: Control;
+  handleTasksRpc: ReturnType<typeof createTasksRpcHandler>;
+  spawnCalls: Array<Record<string, unknown>>;
+  events: string[];
+}) {
+  return {
+    projects: {
+      list: async () => args.bbProjects,
+      attachments: { read: makeAttachmentReader(args.attachmentFiles) },
+    },
+    providers: makeProvidersSdk(args.planProviders, args.planSessionProviders),
+    plugins: {
+      token: async (tokenArgs: { pluginId: string }) => ({
+        ok: true as const,
+        token: `token-${String(tokenArgs.pluginId)}`,
+      }),
+      callRpc: async (rpcArgs: { method: string; input?: unknown }) => {
+        const input = (rpcArgs.input ?? {}) as Record<string, unknown>;
+        return (await args.handleTasksRpc(rpcArgs.method, input)) as never;
       },
     },
+    threads: {
+      spawn: async (spawnArgs: unknown) => {
+        args.spawnCalls.push(spawnArgs as Record<string, unknown>);
+        args.events.push("spawn");
+        const failure = args.control.failSpawn?.(spawnArgs);
+        if (failure) throw failure;
+        return { id: `thr_${args.spawnCalls.length}` };
+      },
+    },
+  };
+}
+
+async function setup(options: SetupOptions = {}) {
+  const bbProjects = options.bbProjects ? [...options.bbProjects] : [makeBbProject()];
+  const attachmentFiles = options.attachments ? [...options.attachments] : [];
+  const spawnCalls: Array<Record<string, unknown>> = [];
+  const uploadCalls: UploadCall[] = [];
+  const events: string[] = [];
+  const control: Control = {
+    failSpawn: null,
+    failAttach: false,
+    failListProjects: null,
+    failListAll: null,
+    failUpload: null,
+  };
+  const tasksState: TasksTestState = {
+    control,
+    projects: options.projects ? [...options.projects] : [makeProject()],
+    tasks: options.tasks ? [...options.tasks] : [],
+    rpcCalls: [],
+    createProjectInputs: [],
+    createInputs: [],
+    updateInputs: [],
+    attachCalls: [],
+  };
+  const {
+    projects,
+    attachCalls,
+    createProjectInputs,
+    createInputs,
+    updateInputs,
+    rpcCalls,
+  } = tasksState;
+  const handleTasksRpc = createTasksRpcHandler(tasksState);
+  const planProviders = new Set(options.planProviders ?? ["codex"]);
+  const planSessionProviders = new Set(options.planSessionProviders ?? []);
+
+  const sdk = createTestSdk({
+    bbProjects,
+    attachmentFiles,
+    planProviders,
+    planSessionProviders,
+    control,
+    handleTasksRpc,
+    spawnCalls,
+    events,
   });
+  const host = createFakePluginHost({ pluginId: "thin-factory", sdk });
+  vi.stubGlobal("fetch", makeUploadFetch(uploadCalls, events, control));
   hosts.push(host);
   const core = createCore(host.bb, { now: options.now });
   if (options.config !== undefined) await core.saveConfig(options.config);
@@ -259,18 +403,24 @@ async function setup(
     createInputs,
     updateInputs,
     spawnCalls,
+    uploadCalls,
+    events,
     rpcCalls,
     get tasks() {
-      return taskList;
+      return tasksState.tasks;
     },
     pushTask(task: TasksTask) {
-      taskList.push(task);
+      tasksState.tasks.push(task);
     },
     setTaskStatus(taskId: string, status: TaskStatus) {
-      taskList = taskList.map((task) => (task.id === taskId ? { ...task, status } : task));
+      tasksState.tasks = tasksState.tasks.map((task) =>
+        task.id === taskId ? { ...task, status } : task,
+      );
     },
     editTask(taskId: string, overrides: Partial<TasksTask>) {
-      taskList = taskList.map((task) => (task.id === taskId ? { ...task, ...overrides } : task));
+      tasksState.tasks = tasksState.tasks.map((task) =>
+        task.id === taskId ? { ...task, ...overrides } : task,
+      );
     },
   };
 }
@@ -284,6 +434,12 @@ async function captureError(promise: Promise<unknown>): Promise<Error | null> {
   } catch (cause) {
     return cause instanceof Error ? cause : new Error(String(cause));
   }
+}
+
+function hasWarning(ctx: CoreTestContext, ...parts: string[]): boolean {
+  return ctx.host.harness.inspection.logEntries.some(
+    (entry) => entry.level === "warn" && parts.every((part) => entry.message.includes(part)),
+  );
 }
 
 async function boardTaskIds(
@@ -505,6 +661,7 @@ describe("reconcile", () => {
         const input = ctx.spawnCalls[0]!.input as Array<{ text: string }>;
         expect(input[0]!.text).toContain("Do it");
         expect(input[0]!.text).toContain("bb tasks show TFT-2");
+        expect(input[0]!.text).toContain("bb tasks attachment get <attachment-id> --out <path>");
         expect(input[0]!.text).toContain("bb tasks comment TFT-2");
         expect(input[0]!.text).not.toContain("bb tasks update TFT-2 --status");
         expect(input[0]!.text).toContain("Do not change the task's status");
@@ -676,14 +833,7 @@ describe("reconcile", () => {
     });
 
     it("logs the fallback", () => {
-      expect(
-        ctx.host.harness.inspection.logEntries.some(
-          (entry) =>
-            entry.level === "warn" &&
-            entry.message.includes("has no plan mode") &&
-            entry.message.includes("build mode"),
-        ),
-      ).toBe(true);
+      expect(hasWarning(ctx, "has no plan mode", "build mode")).toBe(true);
     });
   });
 
@@ -1744,6 +1894,163 @@ describe("quickAdd", () => {
     });
   });
 
+  describe("attachments", () => {
+    const attachmentBytes = new Uint8Array([1, 2, 3, 4]);
+    const attachment = {
+      path: "attachments/spec.txt",
+      name: "spec.txt",
+      mimeType: "text/plain",
+      sizeBytes: attachmentBytes.byteLength,
+    };
+    let ctx: CoreTestContext;
+
+    function quickAddWithAttachments(attachments: QuickAddAttachment[] = [attachment]) {
+      return ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Fix checkout",
+        status: "todo",
+        triggerIds: ["s1"],
+        attachments,
+      });
+    }
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "s1",
+                name: "Plan",
+                prompt: { text: "Plan it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+        attachments: [
+          {
+            projectId: "proj_1",
+            path: attachment.path,
+            bytes: attachmentBytes,
+            mimeType: "text/plain",
+          },
+        ],
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe("when creating a task with an attachment", () => {
+      let result: QuickAddResult;
+
+      beforeEach(async () => {
+        result = await quickAddWithAttachments();
+      });
+
+      it("uploads the project attachment to the task", () => {
+        expect(ctx.uploadCalls).toHaveLength(1);
+        expect(ctx.uploadCalls[0]).toMatchObject({
+          taskId: result.task.id,
+          fileName: "spec.txt",
+          mime: "text/plain",
+          token: "token-tasks",
+        });
+        expect(Array.from(ctx.uploadCalls[0]!.bytes)).toEqual([1, 2, 3, 4]);
+      });
+
+      it("attaches the file before starting triggers", () => {
+        expect(ctx.events).toEqual(["upload:spec.txt", "spawn"]);
+      });
+
+      it("does not report attachment failures", () => {
+        expect(result.attachmentErrors).toBeUndefined();
+      });
+    });
+
+    describe("when the client and stored attachment MIME types differ", () => {
+      beforeEach(async () => {
+        await quickAddWithAttachments([{ ...attachment, mimeType: "application/json" }]);
+      });
+
+      it("uploads the stored attachment MIME type", () => {
+        expect(ctx.uploadCalls[0]?.mime).toBe("text/plain");
+      });
+    });
+
+    describe("when the attachment upload fails", () => {
+      let result: QuickAddResult;
+
+      beforeEach(async () => {
+        ctx.control.failUpload = () => new Error("storage unavailable");
+        result = await quickAddWithAttachments();
+      });
+
+      it("still creates the task", () => {
+        expect(result.task).toMatchObject({ key: "TFT-1" });
+      });
+
+      it("still starts the trigger", () => {
+        expect(result.runs).toHaveLength(1);
+        expect(result.runs[0]).toMatchObject({ state: "started" });
+      });
+
+      it("reports the failed attachment", () => {
+        expect(result.attachmentErrors).toEqual([
+          { name: "spec.txt", error: "storage unavailable" },
+        ]);
+      });
+
+      it("logs a warning", () => {
+        expect(hasWarning(ctx, "could not attach spec.txt")).toBe(true);
+      });
+    });
+
+    describe("when the project attachment is missing", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          quickAddWithAttachments([{ ...attachment, path: "attachments/missing.txt" }]),
+        );
+      });
+
+      it("rejects with the attachment name", () => {
+        expect(error?.message).toContain('Could not read attachment "spec.txt"');
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+
+      it("does not start triggers", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+
+    describe("when the attachment exceeds the size limit", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          quickAddWithAttachments([{ ...attachment, sizeBytes: MAX_ATTACHMENT_BYTES + 1 }]),
+        );
+      });
+
+      it("rejects with the size limit", () => {
+        expect(error?.message).toBe(
+          `Attachment "spec.txt" exceeds the ${MAX_ATTACHMENT_LIMIT_LABEL} limit.`,
+        );
+      });
+
+      it("does not upload the file", () => {
+        expect(ctx.uploadCalls).toHaveLength(0);
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
+      });
+    });
+  });
+
   describe("validation", () => {
     let ctx: CoreTestContext;
 
@@ -2007,11 +2314,7 @@ describe("quickAdd", () => {
     });
 
     it("logs a warning", () => {
-      expect(
-        ctx.host.harness.inspection.logEntries.some(
-          (entry) => entry.level === "warn" && entry.message.includes("could not attach"),
-        ),
-      ).toBe(true);
+      expect(hasWarning(ctx, "could not attach")).toBe(true);
     });
   });
 

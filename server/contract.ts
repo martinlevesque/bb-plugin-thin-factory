@@ -50,6 +50,22 @@ export const promptMentionSchema = z
   })
   .strict();
 
+const quickAddAttachmentSchema = z
+  .object({
+    path: z.string().min(1).max(2048),
+    name: z.string().min(1).max(255),
+    mimeType: z.string().max(255).optional(),
+    sizeBytes: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+const attachmentFailureSchema = z
+  .object({
+    name: z.string(),
+    error: z.string(),
+  })
+  .strict();
+
 const promptDraftSchema = z
   .object({
     text: z.string(),
@@ -268,11 +284,13 @@ export const rpcContract = defineRpcContract({
         status: taskStatusSchema,
         taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
         triggerIds: z.array(z.string()).default([]),
+        attachments: z.array(quickAddAttachmentSchema).default([]),
       })
       .strict(),
     output: z.object({
       task: taskSummarySchema,
       runs: z.array(boardRunSchema),
+      attachmentErrors: z.array(attachmentFailureSchema).optional(),
     }),
   },
   move_task: {
