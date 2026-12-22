@@ -293,6 +293,23 @@ export const rpcContract = defineRpcContract({
       attachmentErrors: z.array(attachmentFailureSchema).optional(),
     }),
   },
+  run_task: {
+    input: z
+      .object({
+        taskId: z.string(),
+        name: z.string().max(120).default(""),
+        environment: triggerEnvironmentSchema.default(DEFAULT_TRIGGER_ENVIRONMENT),
+        prompt: promptDraftSchema.refine(
+          (draft) => draft.text.trim().length > 0,
+          "Write a run prompt first.",
+        ),
+      })
+      .strict(),
+    output: z.object({
+      task: taskSummarySchema,
+      runs: z.array(boardRunSchema),
+    }),
+  },
   move_task: {
     input: z
       .object({

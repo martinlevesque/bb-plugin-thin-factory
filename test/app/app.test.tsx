@@ -116,6 +116,16 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
       },
       runs: [],
     }),
+    run_task: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: "Fix login",
+        status: "todo",
+        taskType: "task",
+      },
+      runs: [],
+    }),
     move_task: (input) => ({
       task: {
         id: input.taskId,
@@ -1198,6 +1208,419 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("manual runs", () => {
+      let slot: RenderedSlot;
+      let dialog: HTMLElement;
+      let prompt: HTMLTextAreaElement;
+      let boardTasks: BoardTask[];
+      let runCalls: Array<Record<string, unknown>>;
+      let runError: Error | null;
+      let spawnFailure: boolean;
+      let runGate: Promise<void> | null;
+
+      beforeEach(async () => {
+        boardTasks = [
+          makeBoardTask({
+            id: "task_1",
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: "todo",
+            runs: [
+              makeBoardRun({ id: "run_execute", triggerName: "Execute", threadId: "thr_execute" }),
+              makeBoardRun({ id: "run_qa", triggerName: "QA", threadId: "thr_qa" }),
+            ],
+          }),
+        ];
+        runCalls = [];
+        runError = null;
+        spawnFailure = false;
+        runGate = null;
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          rpc: {
+            board_get: () => ({
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
+              tasks: boardTasks,
+            }),
+            skills_list: () => ({
+              skills: [makeSkill("review-code", "project", "Review the code")],
+            }),
+            run_task: async (input) => {
+              runCalls.push(input as Record<string, unknown>);
+              if (runError !== null) throw runError;
+              if (runGate !== null) await runGate;
+              const task = boardTasks.find((entry) => entry.id === input.taskId)!;
+              const runNumber = runCalls.length;
+              const run = makeBoardRun({
+                id: `run_manual_${runNumber}`,
+                taskId: task.id,
+                taskKey: task.key,
+                taskTitle: task.title,
+                taskStatus: task.status,
+                triggerId: `manual_${runNumber}`,
+                triggerName: input.name || "Review it",
+                threadId: spawnFailure ? null : `thr_manual_${runNumber}`,
+                state: spawnFailure ? "failed" : "started",
+                error: spawnFailure ? "provider unavailable" : null,
+                createdAt: 100 + runNumber,
+              });
+              boardTasks = boardTasks.map((entry) =>
+                entry.id === task.id ? { ...entry, runs: [...entry.runs, run] } : entry,
+              );
+              return {
+                task: {
+                  id: task.id,
+                  key: task.key,
+                  title: task.title,
+                  status: task.status,
+                  taskType: task.taskType,
+                },
+                runs: [run],
+              };
+            },
+          },
+          sdk: {
+            threads: {
+              list: async () => [makeThreadListItem("thr_context", "Context thread")],
+            },
+          },
+        });
+        fireEvent.click(await slot.findByRole("button", { name: "Add run to TFT-1" }));
+        dialog = await slot.findByRole("dialog", { name: "Add run to TFT-1" });
+        prompt = (await slot.findByLabelText("Run prompt for TFT-1")) as HTMLTextAreaElement;
+      });
+
+      it("opens a dialog from the existing run row", () => {
+        expect(dialog).toBeTruthy();
+        expect(slot.getByRole("button", { name: "Open thread Execute for TFT-1" })).toBeTruthy();
+        expect(slot.getByRole("button", { name: "Open thread QA for TFT-1" })).toBeTruthy();
+      });
+
+      it("portals the overlay above adjacent panes", () => {
+        const card = slot.getByText("Fix checkout").closest("article")!;
+        const overlay = dialog.parentElement!;
+
+        expect(card.contains(dialog)).toBe(false);
+        expect(overlay.parentElement).toBe(document.body);
+        expect(overlay.getAttribute("data-modal-overlay")).toBe("true");
+        expect(overlay.className).toContain("z-[100]");
+      });
+
+      it("disables submission while the prompt is empty", () => {
+        const start = slot.getByRole("button", { name: "Start run" }) as HTMLButtonElement;
+        expect(start.disabled).toBe(true);
+        fireEvent.click(start);
+        expect(runCalls).toHaveLength(0);
+      });
+
+      it("defaults the shared environment selector to Worktree", () => {
+        const environment = slot.getByRole("combobox", {
+          name: "Environment for TFT-1",
+        }) as HTMLSelectElement;
+        expect(environment.value).toBe("worktree");
+        expect(within(environment).getByRole("option", { name: "Project checkout" })).toBeTruthy();
+      });
+
+      describe("when Project checkout is selected", () => {
+        beforeEach(async () => {
+          fireEvent.change(slot.getByRole("combobox", { name: "Environment for TFT-1" }), {
+            target: { value: "project-checkout" },
+          });
+          fireEvent.change(prompt, { target: { value: "Review it" } });
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await waitFor(() => expect(runCalls).toHaveLength(1));
+        });
+
+        it("submits the selected environment", () => {
+          expect(runCalls[0]).toMatchObject({ environment: "project-checkout" });
+        });
+      });
+
+      describe("when submitting a named run", () => {
+        beforeEach(async () => {
+          fireEvent.change(slot.getByLabelText("Run name for TFT-1"), {
+            target: { value: "  Review  " },
+          });
+          fireEvent.change(prompt, { target: { value: "Review the implementation" } });
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await waitFor(() => expect(runCalls).toHaveLength(1));
+          await slot.findByRole("button", { name: "Open thread Review for TFT-1" });
+        });
+
+        it("sends the task id, trimmed name, and prompt draft", () => {
+          expect(runCalls[0]).toEqual({
+            taskId: "task_1",
+            name: "Review",
+            environment: "worktree",
+            prompt: { text: "Review the implementation", mentions: [] },
+          });
+        });
+
+        it("closes the dialog", () => {
+          expect(slot.queryByRole("dialog", { name: "Add run to TFT-1" })).toBeNull();
+        });
+
+        it("adds a Review chip beside Execute and QA", () => {
+          expect(slot.getByRole("button", { name: "Open thread Execute for TFT-1" })).toBeTruthy();
+          expect(slot.getByRole("button", { name: "Open thread QA for TFT-1" })).toBeTruthy();
+          expect(slot.getByRole("button", { name: "Open thread Review for TFT-1" })).toBeTruthy();
+        });
+
+        it("announces the started run", () => {
+          expect(slot.getByText("Added run to TFT-1 · started 1 thread")).toBeTruthy();
+        });
+
+        it("opens the manual thread from its chip", () => {
+          fireEvent.click(slot.getByRole("button", { name: "Open thread Review for TFT-1" }));
+          expect(slot.inspection.navigateCalls).toEqual(
+            expect.arrayContaining([
+              { method: "toThread", threadId: "thr_manual_1", options: { split: true } },
+            ]),
+          );
+        });
+      });
+
+      describe("skill mentions", () => {
+        beforeEach(async () => {
+          fireEvent.change(prompt, { target: { value: "Check /rev" } });
+          const option = await slot.findByRole("option", { name: /\/review-code/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill review-code" });
+        });
+
+        it("inserts the skill token", () => {
+          expect(prompt.value).toBe("Check /review-code ");
+        });
+
+        it("shows a removable mention chip", () => {
+          expect(slot.getByRole("button", { name: "Remove skill review-code" })).toBeTruthy();
+        });
+
+        describe("when surrounding text is edited before submission", () => {
+          beforeEach(async () => {
+            fireEvent.change(prompt, {
+              target: { value: "Please check /review-code carefully" },
+            });
+            fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+            await waitFor(() => expect(runCalls).toHaveLength(1));
+          });
+
+          it("submits the shifted range and structured skill resource", () => {
+            expect(runCalls[0]).toMatchObject({
+              prompt: {
+                text: "Please check /review-code carefully",
+                mentions: [
+                  {
+                    start: "Please check ".length,
+                    end: "Please check ".length + "/review-code".length,
+                    resource: {
+                      kind: "command",
+                      source: "skill",
+                      trigger: "/",
+                      name: "review-code",
+                      origin: "project",
+                      label: "review-code",
+                      argumentHint: null,
+                    },
+                  },
+                ],
+              },
+            });
+          });
+        });
+      });
+
+      describe("thread mentions", () => {
+        beforeEach(async () => {
+          fireEvent.change(prompt, { target: { value: "Check @con" } });
+          const option = await slot.findByRole("option", { name: /@Context thread/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove thread Context thread" });
+        });
+
+        it("inserts the serialized thread token", () => {
+          expect(prompt.value).toBe("Check @thread:thr_context ");
+        });
+
+        it("displays the thread label inline", () => {
+          const inline = slot.getByText("@Context thread", {
+            selector: "[data-inline-thread-mention]",
+          });
+          expect(inline.getAttribute("data-inline-thread-mention")).toBe("thr_context");
+          expect(prompt.value).toBe("Check @thread:thr_context ");
+        });
+
+        it("displays the thread label on its mention chip", () => {
+          const remove = slot.getByRole("button", { name: "Remove thread Context thread" });
+          expect(remove.parentElement?.textContent).toBe("@Context thread×");
+        });
+
+        it("removes the mention with its chip", () => {
+          fireEvent.click(slot.getByRole("button", { name: "Remove thread Context thread" }));
+          expect(slot.queryByRole("button", { name: "Remove thread Context thread" })).toBeNull();
+          expect(prompt.value).toBe("Check  ");
+        });
+
+        it("submits the structured thread resource", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await waitFor(() => expect(runCalls).toHaveLength(1));
+
+          expect(runCalls[0]).toMatchObject({
+            prompt: {
+              text: "Check @thread:thr_context ",
+              mentions: [
+                {
+                  start: 6,
+                  end: 6 + "@thread:thr_context".length,
+                  resource: {
+                    kind: "thread",
+                    threadId: "thr_context",
+                    projectId: "proj_1",
+                    label: "Context thread",
+                  },
+                },
+              ],
+            },
+          });
+        });
+      });
+
+      it("uses Enter to select a mention without starting the run", async () => {
+        fireEvent.change(prompt, { target: { value: "Check @con" } });
+        await slot.findByRole("listbox", { name: "Thread suggestions" });
+
+        fireEvent.keyDown(prompt, { key: "Enter" });
+
+        expect(prompt.value).toBe("Check @thread:thr_context ");
+        expect(runCalls).toHaveLength(0);
+      });
+
+      it("prevents duplicate submissions while the run is starting", async () => {
+        let releaseRun!: () => void;
+        runGate = new Promise<void>((resolve) => {
+          releaseRun = resolve;
+        });
+        fireEvent.change(prompt, { target: { value: "Review it" } });
+        const start = slot.getByRole("button", { name: "Start run" });
+
+        fireEvent.click(start);
+        await waitFor(() => expect(runCalls).toHaveLength(1));
+        fireEvent.click(start);
+        expect(runCalls).toHaveLength(1);
+
+        releaseRun();
+        await waitFor(() =>
+          expect(slot.queryByRole("dialog", { name: "Add run to TFT-1" })).toBeNull(),
+        );
+      });
+
+      describe("when the RPC fails", () => {
+        beforeEach(async () => {
+          runError = new Error("Run failed");
+          fireEvent.change(prompt, { target: { value: "Keep this draft" } });
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await within(dialog).findByRole("alert");
+        });
+
+        it("shows the error inside the dialog", () => {
+          expect(within(dialog).getByRole("alert").textContent).toBe("Run failed");
+        });
+
+        it("keeps the dialog and draft open", () => {
+          expect(slot.getByRole("dialog", { name: "Add run to TFT-1" })).toBeTruthy();
+          expect(prompt.value).toBe("Keep this draft");
+        });
+      });
+
+      describe("when spawning fails", () => {
+        beforeEach(async () => {
+          spawnFailure = true;
+          fireEvent.change(slot.getByLabelText("Run name for TFT-1"), {
+            target: { value: "Review" },
+          });
+          fireEvent.change(prompt, { target: { value: "Review it" } });
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await slot.findByText("Review: failed");
+        });
+
+        it("closes the dialog", () => {
+          expect(slot.queryByRole("dialog", { name: "Add run to TFT-1" })).toBeNull();
+        });
+
+        it("displays the persisted failure on the run chip", () => {
+          const failed = slot.getByText("Review: failed");
+          expect(failed.parentElement?.getAttribute("title")).toBe("provider unavailable");
+        });
+      });
+
+      describe("when repeating a run with the same name", () => {
+        beforeEach(async () => {
+          const submit = async (expectedCalls: number) => {
+            fireEvent.change(slot.getByLabelText("Run name for TFT-1"), {
+              target: { value: "Review" },
+            });
+            fireEvent.change(prompt, { target: { value: "Review it" } });
+            fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+            await waitFor(() => expect(runCalls).toHaveLength(expectedCalls));
+            await waitFor(() =>
+              expect(slot.queryByRole("dialog", { name: "Add run to TFT-1" })).toBeNull(),
+            );
+          };
+
+          await submit(1);
+          fireEvent.click(slot.getByRole("button", { name: "Add run to TFT-1" }));
+          dialog = await slot.findByRole("dialog", { name: "Add run to TFT-1" });
+          prompt = (await slot.findByLabelText("Run prompt for TFT-1")) as HTMLTextAreaElement;
+          await submit(2);
+        });
+
+        it("submits two independent runs", () => {
+          expect(runCalls.map((call) => call.name)).toEqual(["Review", "Review"]);
+        });
+
+        it("shows both same-name chips", () => {
+          expect(slot.getAllByRole("button", { name: "Open thread Review for TFT-1" })).toHaveLength(
+            2,
+          );
+        });
+      });
+    });
+
+    describe("manual runs without thread defaults", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({
+            enabledStatuses: ["todo"],
+            defaults: { providerId: "", model: "" },
+          }),
+          tasks: [makeBoardTask({ id: "task_1", key: "TFT-1", title: "Fix checkout" })],
+        });
+        fireEvent.click(await slot.findByRole("button", { name: "Add run to TFT-1" }));
+        await slot.findByRole("dialog", { name: "Add run to TFT-1" });
+        fireEvent.change(slot.getByLabelText("Run prompt for TFT-1"), {
+          target: { value: "Review it" },
+        });
+      });
+
+      it("explains that defaults are required", () => {
+        const dialog = slot.getByRole("dialog", { name: "Add run to TFT-1" });
+        expect(
+          within(dialog).getByText(
+            "Choose a default provider and model in Settings before starting threads.",
+          ),
+        ).toBeTruthy();
+      });
+
+      it("disables the Start run button", () => {
+        expect((slot.getByRole("button", { name: "Start run" }) as HTMLButtonElement).disabled).toBe(
+          true,
+        );
+      });
+    });
+
     describe("task links", () => {
       let slot: RenderedSlot;
       let link: HTMLAnchorElement;
@@ -1418,7 +1841,8 @@ describe("Thin Factory page", () => {
         });
 
         it("disables dragging for the task card", () => {
-          expect(input.closest("article")!.draggable).toBe(false);
+          const card = slot.getByRole("link", { name: "Open TFT-1 in Tasks" }).closest("article")!;
+          expect(card.draggable).toBe(false);
         });
       });
 
@@ -1615,6 +2039,10 @@ describe("Thin Factory page", () => {
 
           expect(card.draggable).toBe(false);
           expect(slot.queryByRole("button", { name: "Rename task TFT-9" })).toBeNull();
+        });
+
+        it("does not offer manual runs", () => {
+          expect(slot.queryByRole("button", { name: "Add run to TFT-9" })).toBeNull();
         });
 
         describe("when unarchiving the task", () => {

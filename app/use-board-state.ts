@@ -14,8 +14,9 @@ import {
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
+  type TriggerEnvironment,
 } from "../shared/model";
-import { taskTitleFromPrompt } from "../shared/prompt";
+import { reconcilePromptMentions, taskTitleFromPrompt } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
 import { STATUS_LABELS } from "./labels";
 
@@ -25,6 +26,12 @@ export interface QuickAddInput {
   taskType: TaskType;
   triggerIds: string[];
   attachments: File[];
+}
+
+export interface RunTaskInput {
+  name: string;
+  environment: TriggerEnvironment;
+  prompt: PromptDraft;
 }
 
 function runNotice(action: string, runs: BoardRun[]): string {
@@ -211,6 +218,38 @@ export function useBoardState(contextProjectId: string | null) {
     [canCreate, projectLinkError, refreshBoard, rpc, sdk, selectedProjectId],
   );
 
+  const runTask = useCallback(
+    async (task: BoardTask, input: RunTaskInput): Promise<boolean> => {
+      setActionError(null);
+      setNotice(null);
+      const prompt = {
+        text: input.prompt.text,
+        mentions: reconcilePromptMentions(input.prompt.text, input.prompt.mentions),
+      };
+      if (prompt.text.trim() === "") {
+        throw new Error("Write a run prompt first.");
+      }
+      if (!defaultsReady) {
+        throw new Error("Choose a default provider and model in Settings before starting threads.");
+      }
+      try {
+        const result = await rpc.call("run_task", {
+          taskId: task.id,
+          name: input.name.trim(),
+          environment: input.environment,
+          prompt,
+        });
+        setNotice(runNotice(`Added run to ${task.key}`, result.runs));
+        await refreshBoard(selectedProjectRef.current);
+        return true;
+      } catch (cause) {
+        await refreshBoard(selectedProjectRef.current);
+        throw cause;
+      }
+    },
+    [defaultsReady, refreshBoard, rpc],
+  );
+
   const moveTask = useCallback(
     async (task: BoardTask, status: TaskStatus) => {
       setActionError(null);
@@ -285,6 +324,7 @@ export function useBoardState(contextProjectId: string | null) {
     selectProject,
     toggleArchived,
     createTask,
+    runTask,
     moveTask,
     renameTask,
     unarchiveTask,

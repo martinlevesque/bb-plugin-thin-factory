@@ -1,26 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
-import {
-  experimental_threadDisplayTitle as threadDisplayTitle,
-  experimental_usePluginId as usePluginId,
-  useRpc,
-  useSdk,
-} from "@get-bb/plugin-sdk/app";
-import type { rpcContract } from "../../../server/contract";
+import { experimental_usePluginId as usePluginId } from "@get-bb/plugin-sdk/app";
 import {
   DEFAULT_TASK_TYPE,
   type BoardData,
   type PromptDraft,
-  type SkillOption,
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
-  type ThreadOption,
 } from "../../../shared/model";
-import { errorMessage } from "../../../shared/util";
 import { TEXTAREA_CLASS } from "../../styles";
 import { PromptMentionTextarea } from "../skill-mention-textarea";
 import type { QuickAddInput } from "../../use-board-state";
+import { usePromptMentionOptions } from "../../use-prompt-mention-options";
 import { MentionChips } from "../mention-chips";
 import { AttachmentPicker } from "./quick-add-form/attachment-picker";
 import { FormMessages } from "./quick-add-form/form-messages";
@@ -56,15 +48,10 @@ export function QuickAddForm({
   onCreate,
   onOpenSettings,
 }: QuickAddFormProps) {
-  const rpc = useRpc<typeof rpcContract>();
-  const sdk = useSdk();
   const pluginId = usePluginId();
   const promptStorageKey = `${pluginId}:quick-add-prompt`;
   const [prompt, setPrompt] = useState<PromptDraft>(() => readStoredPrompt(promptStorageKey));
-  const [skills, setSkills] = useState<SkillOption[] | null>(null);
-  const [threads, setThreads] = useState<ThreadOption[] | null>(null);
-  const [skillsError, setSkillsError] = useState<string | null>(null);
-  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const { skills, threads, skillsError, threadsError } = usePromptMentionOptions();
   const promptText = prompt.text;
   const [voiceActive, setVoiceActive] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -78,51 +65,6 @@ export function QuickAddForm({
     setPrompt(next);
     writeStoredPrompt(promptStorageKey, next);
   };
-
-  useEffect(() => {
-    let active = true;
-    void (async () => {
-      try {
-        const result = await rpc.call("skills_list", null);
-        if (active) {
-          setSkills(result.skills);
-          setSkillsError(null);
-        }
-      } catch (cause) {
-        if (active) {
-          setSkills([]);
-          setSkillsError(errorMessage(cause));
-        }
-      }
-    })();
-    void (async () => {
-      try {
-        const result = await sdk.threads.list({
-          archived: false,
-          includeHidden: false,
-          limit: 200,
-        });
-        if (active) {
-          setThreads(
-            result.map((thread) => ({
-              id: thread.id,
-              projectId: thread.projectId,
-              label: threadDisplayTitle(thread),
-            })),
-          );
-          setThreadsError(null);
-        }
-      } catch (cause) {
-        if (active) {
-          setThreads([]);
-          setThreadsError(errorMessage(cause));
-        }
-      }
-    })();
-    return () => {
-      active = false;
-    };
-  }, [rpc, sdk]);
 
   useEffect(() => {
     if (config === null) return;

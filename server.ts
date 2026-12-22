@@ -11,6 +11,7 @@ export default async function plugin(bb: BbPluginApi) {
     skills_list: () => core.listSkills(),
     board_get: (input) => core.getBoard(input),
     quick_add: (input) => core.quickAdd(input),
+    run_task: (input) => core.runTask(input),
     move_task: (input) => core.moveTask(input),
     rename_task: async (input) => ({ task: await core.renameTask(input) }),
     unarchive_task: async (input) => ({ task: await core.unarchiveTask(input) }),

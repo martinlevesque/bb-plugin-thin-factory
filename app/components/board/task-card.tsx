@@ -1,19 +1,24 @@
 import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
 import type { BoardTask } from "../../../shared/model";
+import type { RunTaskInput } from "../../use-board-state";
 import { SECONDARY_BUTTON_SMALL, TEXTAREA_CLASS } from "../../styles";
 import { STATUS_LABELS } from "../../labels";
+import { ModalDialog } from "../modal-dialog";
 import { RunChip } from "../run-chip";
 import { TaskTypeBadge } from "../task-type";
+import { ManualRunDialog } from "./manual-run-dialog";
 
 interface TaskCardProps {
   task: BoardTask;
   archived: boolean;
   dragging: boolean;
   movingDisabled: boolean;
+  defaultsReady: boolean;
   onDragStart: (taskId: string) => void;
   onDragEnd: () => void;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
@@ -40,62 +45,53 @@ function RenameTaskDialog({
   onSave,
 }: RenameTaskDialogProps) {
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Rename task ${task.key}`}
-        onKeyDown={(event) => {
-          if (event.key === "Escape" && !saving) {
-            event.preventDefault();
-            onCancel();
-          }
+    <ModalDialog
+      label={`Rename task ${task.key}`}
+      onCancel={onCancel}
+      cancelDisabled={saving}
+    >
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          void onSave();
         }}
-        className="w-full max-w-md rounded-lg border border-border bg-background p-4 shadow-lg"
+        className="space-y-3"
       >
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void onSave();
+        <h2 className="text-sm font-medium">Rename {task.key}</h2>
+        <textarea
+          autoFocus
+          aria-label={`Task title for ${task.key}`}
+          rows={3}
+          value={draftTitle}
+          disabled={saving}
+          onChange={(event) => onDraftTitleChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              void onSave();
+            }
           }}
-          className="space-y-3"
-        >
-          <h2 className="text-sm font-medium">Rename {task.key}</h2>
-          <textarea
-            autoFocus
-            aria-label={`Task title for ${task.key}`}
-            rows={3}
-            value={draftTitle}
+          className={TEXTAREA_CLASS}
+        />
+        <div className="flex items-center justify-end gap-1.5">
+          <button
+            type="submit"
+            className={SECONDARY_BUTTON_SMALL}
+            disabled={saving || draftTitle.trim() === ""}
+          >
+            {saving ? "Saving…" : "Save"}
+          </button>
+          <button
+            type="button"
+            className={SECONDARY_BUTTON_SMALL}
             disabled={saving}
-            onChange={(event) => onDraftTitleChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                void onSave();
-              }
-            }}
-            className={TEXTAREA_CLASS}
-          />
-          <div className="flex items-center justify-end gap-1.5">
-            <button
-              type="submit"
-              className={SECONDARY_BUTTON_SMALL}
-              disabled={saving || draftTitle.trim() === ""}
-            >
-              {saving ? "Saving…" : "Save"}
-            </button>
-            <button
-              type="button"
-              className={SECONDARY_BUTTON_SMALL}
-              disabled={saving}
-              onClick={onCancel}
-            >
-              Cancel
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+        </div>
+      </form>
+    </ModalDialog>
   );
 }
 
@@ -104,13 +100,16 @@ export function TaskCard({
   archived,
   dragging,
   movingDisabled,
+  defaultsReady,
   onDragStart,
   onDragEnd,
   onRenameTask,
+  onRunTask,
   onUnarchiveTask,
   onOpenThread,
 }: TaskCardProps) {
   const [renaming, setRenaming] = useState(false);
+  const [addingRun, setAddingRun] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [saving, setSaving] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
@@ -152,9 +151,9 @@ export function TaskCard({
 
   return (
     <article
-      draggable={!archived && !movingDisabled && !renaming}
+      draggable={!archived && !movingDisabled && !renaming && !addingRun}
       onDragStart={(event) => {
-        if (archived || movingDisabled || renaming) {
+        if (archived || movingDisabled || renaming || addingRun) {
           event.preventDefault();
           return;
         }
@@ -164,7 +163,7 @@ export function TaskCard({
       }}
       onDragEnd={onDragEnd}
       className={`space-y-1.5 rounded-md border border-border p-2 transition-opacity ${
-        archived || movingDisabled || renaming ? "" : "cursor-grab active:cursor-grabbing"
+        archived || movingDisabled || renaming || addingRun ? "" : "cursor-grab active:cursor-grabbing"
       } ${dragging ? "opacity-50" : ""}`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
@@ -237,11 +236,21 @@ export function TaskCard({
           </button>
         )}
       </div>
-      {task.runs.length > 0 ? (
-        <div className="flex flex-wrap gap-1">
+      {!archived || task.runs.length > 0 ? (
+        <div className="flex flex-wrap items-center gap-1">
           {task.runs.map((run) => (
             <RunChip key={run.id} run={run} taskKey={task.key} onOpenThread={onOpenThread} />
           ))}
+          {archived ? null : (
+            <button
+              type="button"
+              aria-label={`Add run to ${task.key}`}
+              onClick={() => setAddingRun(true)}
+              className="inline-flex items-center rounded border border-dashed border-border px-1.5 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+            >
+              + Add run
+            </button>
+          )}
         </div>
       ) : null}
       {renaming && !archived ? (
@@ -252,6 +261,14 @@ export function TaskCard({
           onDraftTitleChange={setDraftTitle}
           onCancel={cancelRenaming}
           onSave={rename}
+        />
+      ) : null}
+      {addingRun && !archived ? (
+        <ManualRunDialog
+          task={task}
+          defaultsReady={defaultsReady}
+          onCancel={() => setAddingRun(false)}
+          onStart={(input) => onRunTask(task, input)}
         />
       ) : null}
     </article>

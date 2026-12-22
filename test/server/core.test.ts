@@ -28,6 +28,7 @@ import {
 type Core = ReturnType<typeof createCore>;
 type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
 type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
+type RunTaskResult = Awaited<ReturnType<Core["runTask"]>>;
 type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
 type RenameTaskResult = Awaited<ReturnType<Core["renameTask"]>>;
 type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
@@ -2353,6 +2354,387 @@ describe("quickAdd", () => {
 
     it("spawns one thread", () => {
       expect(ctx.spawnCalls).toHaveLength(1);
+    });
+  });
+});
+
+describe("runTask", () => {
+  describe("with an existing linked task", () => {
+    let ctx: CoreTestContext;
+    let result: RunTaskResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeTodoTriggersConfig(),
+        tasks: [makeTask()],
+      });
+      await ctx.core.reconcile();
+      result = await ctx.core.runTask({
+        taskId: "task_1",
+        name: "  Review  ",
+        prompt: makeMentionedQuickAddPrompt(),
+      });
+    });
+
+    it("starts one manual run with the trimmed name", () => {
+      expect(result.runs).toHaveLength(1);
+      expect(result.runs[0]).toMatchObject({
+        taskId: "task_1",
+        triggerName: "Review",
+        threadId: "thr_1",
+        state: "started",
+        error: null,
+      });
+    });
+
+    it("uses the configured thread defaults and a managed worktree", () => {
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        projectId: "proj_1",
+        environment: {
+          type: "host",
+          hostId: "host_1",
+          workspace: {
+            type: "managed-worktree",
+            baseBranch: { kind: "default" },
+          },
+        },
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+        permissionMode: "auto",
+        title: "TFT-1 · Fix login · Review",
+      });
+    });
+
+    it("preserves skill and thread mentions after the Plan prefix", () => {
+      const prompt = makeMentionedQuickAddPrompt();
+      const input = ctx.spawnCalls[0]!.input as Array<{
+        text: string;
+        mentions: Array<{ start: number; end: number; resource: Record<string, unknown> }>;
+      }>;
+      const body = input[0]!;
+      const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+      const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+
+      expect(body.text.startsWith("/plan ")).toBe(true);
+      expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+      expect(skill.start).toBe("/plan ".length + prompt.text.indexOf("/review"));
+      expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
+      expect(thread.start).toBe("/plan ".length + prompt.text.indexOf("@thread:thr_source"));
+      expect(thread.resource).toEqual({
+        kind: "thread",
+        threadId: "thr_source",
+        projectId: "proj_1",
+        label: "Source thread",
+      });
+    });
+
+    it("includes the standard task context and progress instructions", () => {
+      const input = ctx.spawnCalls[0]!.input as Array<{ text: string }>;
+      expect(input[0]!.text).toContain("Task TFT-1 — Fix login");
+      expect(input[0]!.text).toContain("Reproduce and fix it.");
+      expect(input[0]!.text).toContain("bb tasks show TFT-1");
+      expect(input[0]!.text).toContain("bb tasks attachment get <attachment-id> --out <path>");
+      expect(input[0]!.text).toContain("bb tasks comment TFT-1");
+      expect(input[0]!.text).toContain("Do not change the task's status");
+    });
+
+    it("attaches the spawned thread to the task", () => {
+      expect(ctx.attachCalls).toEqual([{ taskId: "task_1", threadId: "thr_1" }]);
+    });
+
+    it("returns the unchanged task summary", () => {
+      expect(result.task).toEqual({
+        id: "task_1",
+        key: "TFT-1",
+        title: "Fix login",
+        status: "todo",
+        taskType: "task",
+      });
+    });
+
+    it("does not update the task through Tasks", () => {
+      expect(ctx.updateInputs).toEqual([]);
+      expect(ctx.tasks[0]?.status).toBe("todo");
+    });
+
+    it("does not change reusable trigger configuration", async () => {
+      expect(await ctx.core.getConfig()).toEqual(makeTodoTriggersConfig());
+    });
+
+    it("persists the run on the task's board card", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks[0]?.runs).toEqual(result.runs);
+    });
+
+    describe("on the next reconcile", () => {
+      let reconciled: ReconcileResult;
+
+      beforeEach(async () => {
+        reconciled = await ctx.core.reconcile();
+      });
+
+      it("does not report a status transition", () => {
+        expect(reconciled.transitions).toBe(0);
+      });
+
+      it("does not start another run", () => {
+        expect(reconciled.runs).toEqual([]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+  });
+
+  describe("with Project checkout selected", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({ config: makeConfig(), tasks: [makeTask()] });
+      await ctx.core.runTask({
+        taskId: "task_1",
+        environment: "project-checkout",
+        prompt: { text: "Review it", mentions: [] },
+      });
+    });
+
+    it("starts the thread in the unmanaged project checkout", () => {
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        environment: {
+          type: "host",
+          hostId: "host_1",
+          workspace: { type: "unmanaged", path: null },
+        },
+      });
+    });
+  });
+
+  describe("when the name is empty", () => {
+    let result: RunTaskResult;
+
+    beforeEach(async () => {
+      const ctx = await setup({ config: makeConfig(), tasks: [makeTask()] });
+      result = await ctx.core.runTask({
+        taskId: "task_1",
+        name: "",
+        prompt: { text: "Review the implementation\nwith care", mentions: [] },
+      });
+    });
+
+    it("uses the prompt preview as the run name", () => {
+      expect(result.runs[0]?.triggerName).toBe("Review the implementation");
+    });
+  });
+
+  describe("with repeated runs using the same name", () => {
+    let ctx: CoreTestContext;
+    let first: RunTaskResult;
+    let second: RunTaskResult;
+
+    beforeEach(async () => {
+      ctx = await setup({ config: makeConfig(), tasks: [makeTask()] });
+      const input = {
+        taskId: "task_1",
+        name: "Review",
+        prompt: { text: "Review it", mentions: [] },
+      };
+      first = await ctx.core.runTask(input);
+      second = await ctx.core.runTask(input);
+    });
+
+    it("starts a separate thread for each run", () => {
+      expect(first.runs[0]?.threadId).toBe("thr_1");
+      expect(second.runs[0]?.threadId).toBe("thr_2");
+      expect(ctx.spawnCalls).toHaveLength(2);
+    });
+
+    it("creates distinct run and ephemeral trigger ids", () => {
+      expect(first.runs[0]?.id).not.toBe(second.runs[0]?.id);
+      expect(first.runs[0]?.triggerId).not.toBe(second.runs[0]?.triggerId);
+    });
+
+    it("shows both same-name runs on the board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks[0]?.runs.map((run) => run.triggerName)).toEqual(["Review", "Review"]);
+    });
+  });
+
+  describe("when spawning fails", () => {
+    let ctx: CoreTestContext;
+    let result: RunTaskResult;
+
+    beforeEach(async () => {
+      ctx = await setup({ config: makeConfig(), tasks: [makeTask()] });
+      ctx.control.failSpawn = () => new Error("provider unavailable");
+      result = await ctx.core.runTask({
+        taskId: "task_1",
+        name: "Review",
+        prompt: { text: "Review it", mentions: [] },
+      });
+    });
+
+    it("returns a failed run with the spawn error", () => {
+      expect(result.runs[0]).toMatchObject({
+        triggerName: "Review",
+        state: "failed",
+        threadId: null,
+        error: "provider unavailable",
+      });
+    });
+
+    it("persists the failed run on the board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks[0]?.runs).toEqual(result.runs);
+    });
+
+    it("does not attach a thread", () => {
+      expect(ctx.attachCalls).toEqual([]);
+    });
+  });
+
+  describe("validation", () => {
+    describe("with a blank prompt", () => {
+      let ctx: CoreTestContext;
+      let error: Error | null;
+
+      beforeEach(async () => {
+        ctx = await setup({ tasks: [makeTask()] });
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "task_1",
+            prompt: { text: "  \n", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects with a prompt error", () => {
+        expect(error?.message).toBe("Write a run prompt first.");
+      });
+
+      it("does not start a thread", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+
+    describe("with an unknown task", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        const ctx = await setup();
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "missing",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects with a task-not-found error", () => {
+        expect(error?.message).toBe("Task not found: missing");
+      });
+    });
+
+    describe("without provider and model defaults", () => {
+      let ctx: CoreTestContext;
+      let error: Error | null;
+
+      beforeEach(async () => {
+        ctx = await setup({
+          config: makeConfig({ defaults: { providerId: "", model: "" } }),
+          tasks: [makeTask()],
+        });
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "task_1",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects with a settings error", () => {
+        expect(error?.message).toBe(
+          "Choose a default provider and model in Settings before starting threads.",
+        );
+      });
+
+      it("does not start a thread", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+
+    describe("with an unlinked Tasks project", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        const ctx = await setup({
+          config: makeConfig(),
+          projects: [makeProject({ linkedBbProjectId: null })],
+          tasks: [makeTask()],
+        });
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "task_1",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects with a project-linkage error", () => {
+        expect(error?.message).toBe("The task's Tasks project is not linked to a BB project.");
+      });
+    });
+
+    describe("with multiple Tasks projects linked to the BB project", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        const ctx = await setup({
+          config: makeConfig(),
+          projects: makeDuplicateLinkedProjects(),
+          tasks: [makeTask()],
+        });
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "task_1",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects the ambiguous mapping", () => {
+        expect(error?.message).toBe(DUPLICATE_LINK_ERROR);
+      });
+    });
+
+    describe("with an archived task", () => {
+      let ctx: CoreTestContext;
+      let error: Error | null;
+
+      beforeEach(async () => {
+        let timestamp = ARCHIVE_TEST_START;
+        ctx = await setup({
+          config: makeConfig({ autoArchiveDays: 1 }),
+          tasks: [makeTask({ status: "done" })],
+          now: () => timestamp,
+        });
+        await ctx.core.reconcile();
+        timestamp += DAY_MS;
+        await ctx.core.reconcile();
+        error = await captureError(
+          ctx.core.runTask({
+            taskId: "task_1",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        );
+      });
+
+      it("rejects with an unarchive-first error", () => {
+        expect(error?.message).toBe("Unarchive the task before starting a run.");
+      });
+
+      it("does not start a thread", () => {
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
     });
   });
 });
