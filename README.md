@@ -80,7 +80,7 @@ bb plugin publish --check
 bb plugin reload thin-factory
 ```
 
-`npm run verify` runs typecheck, all tests, and a production build. The marketplace check validates publication readiness without publishing a release.
+`npm run verify` runs typecheck, all tests, a production build, and generated-package validation. The marketplace check validates publication readiness without publishing a release.
 
 ## License
 
