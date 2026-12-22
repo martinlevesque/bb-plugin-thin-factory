@@ -12,22 +12,30 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BB_APP_VERSION: "0.52.0"
+
 jobs:
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: npm
 
+      - name: Install BB CLI
+        run: npm install --global "bb-app@${BB_APP_VERSION}"
+
       - run: npm ci
 
-      - name: Typecheck
-        run: npm run typecheck
+      - name: Verify plugin
+        run: npm run verify
 
-      - name: Run E2E tests
-        run: npm test
+      - name: Check marketplace publication
+        run: bb plugin publish --check

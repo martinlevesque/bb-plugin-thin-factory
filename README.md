@@ -75,17 +75,12 @@ Disabling a status hides its column and stops its triggers without deleting thei
 
 ```sh
 npm ci
-npm run typecheck
-npm test
-npm run build
+npm run verify
+bb plugin publish --check
 bb plugin reload thin-factory
 ```
 
-Before a marketplace release, also run:
-
-```sh
-bb plugin publish --check
-```
+`npm run verify` runs typecheck, all tests, and a production build. The marketplace check validates publication readiness without publishing a release.
 
 ## License
 
