@@ -10,11 +10,13 @@ import {
 } from "@get-bb/plugin-sdk/testing/app";
 import type { ExperimentalThreadState } from "@get-bb/plugin-sdk/app";
 import { configSchema, rpcContract } from "../../server/contract";
-import type {
-  BoardProject,
-  BoardTask,
-  SkillOption,
-  ThinFactoryConfig,
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_LIMIT_LABEL,
+  type BoardProject,
+  type BoardTask,
+  type SkillOption,
+  type ThinFactoryConfig,
 } from "../../shared/model";
 import {
   makeBoardProject,
@@ -413,6 +415,7 @@ describe("Thin Factory page", () => {
               status: "todo",
               taskType: "task",
               triggerIds: ["plan"],
+              attachments: [],
             });
           });
 
@@ -469,6 +472,7 @@ describe("Thin Factory page", () => {
               status: "todo",
               taskType: "task",
               triggerIds: ["plan", "build"],
+              attachments: [],
             });
           });
         });
@@ -738,6 +742,182 @@ describe("Thin Factory page", () => {
     });
   });
 
+  describe("quick add attachments", () => {
+    let slot: RenderedSlot;
+    let prompt: HTMLTextAreaElement;
+    let fileInput: HTMLInputElement;
+    let quickAddCalls: Array<Record<string, unknown>>;
+    let uploadCalls: Array<{ projectId: string; fileName: string }>;
+    let failUpload: Error | null;
+    let attachmentErrors: Array<{ name: string; error: string }>;
+
+    function makeFile(name = "spec.txt", content = "hello", type = "text/plain") {
+      return new File([content], name, { type });
+    }
+
+    function chooseFile(file: File) {
+      fireEvent.change(fileInput, { target: { files: [file] } });
+    }
+
+    function submitTask(value = "Fix checkout") {
+      fireEvent.change(prompt, { target: { value } });
+      fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+    }
+
+    async function mountAttachmentBoard() {
+      slot = mountBoard({
+        rpc: {
+          quick_add: (input) => {
+            quickAddCalls.push(input as Record<string, unknown>);
+            return {
+              task: {
+                id: "t1",
+                key: "TFT-1",
+                title: "Fix checkout",
+                status: input.status,
+                taskType: input.taskType ?? "task",
+              },
+              runs: [],
+              ...(attachmentErrors.length === 0 ? {} : { attachmentErrors }),
+            };
+          },
+        },
+        sdk: {
+          threads: { list: async () => [] },
+          projects: {
+            attachments: {
+              upload: async (args) => {
+                const file = args.clientFile as File;
+                uploadCalls.push({ projectId: args.projectId, fileName: file.name });
+                if (failUpload !== null) throw failUpload;
+                return {
+                  type: "localFile" as const,
+                  path: `/attachments/${file.name}`,
+                  name: file.name,
+                  mimeType: file.type || "application/octet-stream",
+                  sizeBytes: file.size,
+                  sourceProjectId: args.projectId,
+                };
+              },
+            },
+          },
+        },
+      });
+      prompt = (await slot.findByLabelText("Task prompt")) as HTMLTextAreaElement;
+      fileInput = slot.getByLabelText("Attach files") as HTMLInputElement;
+    }
+
+    beforeEach(async () => {
+      quickAddCalls = [];
+      uploadCalls = [];
+      failUpload = null;
+      attachmentErrors = [];
+      await mountAttachmentBoard();
+    });
+
+    describe("attachment picker", () => {
+      it("offers Attach files from the attachment menu", () => {
+        fireEvent.click(slot.getByRole("button", { name: "Add attachment" }));
+
+        expect(slot.getByRole("menuitem", { name: "Attach files" })).toBeTruthy();
+      });
+
+      it("shows a chip for a selected file", () => {
+        chooseFile(makeFile());
+
+        expect(slot.getByText("spec.txt")).toBeTruthy();
+        expect(slot.getByRole("button", { name: "Remove spec.txt" })).toBeTruthy();
+      });
+
+      it("removes a selected file", () => {
+        chooseFile(makeFile());
+
+        fireEvent.click(slot.getByRole("button", { name: "Remove spec.txt" }));
+
+        expect(slot.queryByRole("button", { name: "Remove spec.txt" })).toBeNull();
+      });
+
+      it("rejects files over the size limit", () => {
+        const largeFile = makeFile("large.bin", "", "application/octet-stream");
+        Object.defineProperty(largeFile, "size", { value: MAX_ATTACHMENT_BYTES + 1 });
+
+        chooseFile(largeFile);
+
+        expect(
+          slot.getByText(`Files must be ${MAX_ATTACHMENT_LIMIT_LABEL} or smaller: large.bin`),
+        ).toBeTruthy();
+        expect(slot.queryByRole("button", { name: "Remove large.bin" })).toBeNull();
+      });
+    });
+
+    describe("when submitting a task with a selected file", () => {
+      beforeEach(async () => {
+        chooseFile(makeFile());
+        submitTask();
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+      });
+
+      it("uploads the file to the selected BB project", () => {
+        expect(uploadCalls).toEqual([{ projectId: "proj_1", fileName: "spec.txt" }]);
+      });
+
+      it("sends the uploaded attachment metadata", () => {
+        expect(quickAddCalls[0]).toMatchObject({
+          attachments: [
+            {
+              path: "/attachments/spec.txt",
+              name: "spec.txt",
+              mimeType: "text/plain",
+              sizeBytes: 5,
+            },
+          ],
+        });
+      });
+
+      it("clears the selected file after creating the task", () => {
+        expect(slot.queryByRole("button", { name: "Remove spec.txt" })).toBeNull();
+      });
+    });
+
+    describe("when the file upload fails", () => {
+      beforeEach(async () => {
+        failUpload = new Error("storage unavailable");
+        chooseFile(makeFile());
+        submitTask();
+        await slot.findByText(/Could not upload "spec.txt": storage unavailable/);
+      });
+
+      it("does not quick-add a task", () => {
+        expect(quickAddCalls).toHaveLength(0);
+      });
+
+      it("keeps the selected file for retry", () => {
+        expect(slot.getByRole("button", { name: "Remove spec.txt" })).toBeTruthy();
+      });
+    });
+
+    describe("when the server reports an attachment failure", () => {
+      beforeEach(async () => {
+        attachmentErrors = [{ name: "spec.txt", error: "storage unavailable" }];
+        chooseFile(makeFile());
+        submitTask();
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+      });
+
+      it("announces the failed attachment", async () => {
+        expect(
+          await slot.findByText(
+            /1 attachment failed: spec\.txt \(storage unavailable\)/,
+          ),
+        ).toBeTruthy();
+      });
+
+      it("clears the selected file after creating the task", () => {
+        expect(slot.queryByRole("button", { name: "Remove spec.txt" })).toBeNull();
+      });
+    });
+  });
+
   describe("task type filtering", () => {
     let slot: RenderedSlot;
     let taskTypeSelect: HTMLSelectElement;
@@ -822,6 +1002,7 @@ describe("Thin Factory page", () => {
           status: "todo",
           taskType: "documentation",
           triggerIds: [],
+          attachments: [],
         });
       });
     });
@@ -859,6 +1040,7 @@ describe("Thin Factory page", () => {
             status: "todo",
             taskType: "bug",
             triggerIds: ["bug-fix"],
+            attachments: [],
           });
         });
       });

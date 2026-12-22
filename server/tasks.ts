@@ -84,6 +84,10 @@ const projectsSchema = z.object({ projects: z.array(projectSchema) });
 const tasksSchema = z.object({ tasks: z.array(taskSchema) });
 const taskSchemaNullable = z.object({ task: taskSchema.nullable() });
 const attachedSchema = z.object({ threadId: z.string() });
+const attachmentUploadSchema = z.object({
+  attachmentId: z.string(),
+  url: z.string(),
+});
 
 function translateTasksError(cause: unknown): Error {
   const record =
@@ -226,6 +230,48 @@ export function createTasksClient(bb: BbPluginApi) {
     },
     async attachThread(taskId: string, threadId: string): Promise<void> {
       await call("taskThreadsAttach", { taskId, threadId }, attachedSchema);
+    },
+    async uploadAttachment(
+      taskId: string,
+      attachment: { name: string; mimeType: string; bytes: Uint8Array },
+    ): Promise<{ attachmentId: string; url: string }> {
+      try {
+        const { token } = await bb.sdk.plugins.token({ pluginId: "tasks" });
+        const query = new URLSearchParams({
+          taskId,
+          fileName: attachment.name,
+          mime: attachment.mimeType,
+        });
+        const response = await fetch(
+          `${bb.server.loopbackBaseUrl}/api/v1/plugins/tasks/http/attachments/upload?${query.toString()}`,
+          {
+            method: "POST",
+            headers: {
+              "x-bb-plugin-token": token,
+              "content-type": attachment.mimeType,
+            },
+            body: new Uint8Array(attachment.bytes),
+          },
+        );
+        const body: unknown = await response.json().catch(() => null);
+        if (!response.ok) {
+          const message =
+            typeof body === "object" &&
+            body !== null &&
+            "error" in body &&
+            typeof body.error === "string"
+              ? body.error
+              : `Tasks attachment upload failed (HTTP ${response.status})`;
+          throw new Error(message);
+        }
+        const parsed = attachmentUploadSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new Error("Tasks attachment upload returned an invalid response.");
+        }
+        return parsed.data;
+      } catch (cause) {
+        throw translateTasksError(cause);
+      }
     },
   };
 }

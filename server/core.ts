@@ -4,15 +4,19 @@ import { configSchema } from "./contract";
 import { spawnTrigger } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_LIMIT_LABEL,
   defaultConfig,
   multipleLinkedTasksProjectsMessage,
   isDefaultsReady,
+  type AttachmentFailure,
   type BoardData,
   type BoardProject,
   type BoardRun,
   type BoardTask,
   type MutationResult,
   type PromptDraft,
+  type QuickAddAttachment,
   type SkillOption,
   type TaskStatus,
   type TaskSummary,
@@ -32,6 +36,58 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ARCHIVE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const MIME_PATTERN = /^(application|audio|font|image|message|model|multipart|text|video)\/[!#$&^_.+\-A-Za-z0-9]+$/;
+
+interface StagedAttachment {
+  name: string;
+  mimeType: string;
+  bytes: Uint8Array;
+}
+
+function attachmentDisplayName(attachment: QuickAddAttachment): string {
+  const pathName = attachment.path.replaceAll("\\", "/").split("/").at(-1)?.trim() ?? "";
+  return (attachment.name.trim() || pathName || "attachment").slice(0, 255);
+}
+
+function normalizeAttachmentMime(...candidates: Array<string | undefined>): string {
+  for (const candidate of candidates) {
+    const mime = candidate?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+    if (MIME_PATTERN.test(mime)) return mime;
+  }
+  return "application/octet-stream";
+}
+
+async function stageAttachments(
+  bb: BbPluginApi,
+  projectId: string,
+  attachments: readonly QuickAddAttachment[],
+): Promise<StagedAttachment[]> {
+  const staged: StagedAttachment[] = [];
+  for (const attachment of attachments) {
+    const name = attachmentDisplayName(attachment);
+    if (attachment.sizeBytes !== undefined && attachment.sizeBytes > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment "${name}" exceeds the ${MAX_ATTACHMENT_LIMIT_LABEL} limit.`);
+    }
+    let read: Awaited<ReturnType<typeof bb.sdk.projects.attachments.read>>;
+    try {
+      read = await bb.sdk.projects.attachments.read({
+        projectId,
+        path: attachment.path,
+      });
+    } catch (cause) {
+      throw new Error(`Could not read attachment "${name}": ${errorMessage(cause)}`);
+    }
+    if (read.bytes.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new Error(`Attachment "${name}" exceeds the ${MAX_ATTACHMENT_LIMIT_LABEL} limit.`);
+    }
+    staged.push({
+      name,
+      mimeType: normalizeAttachmentMime(read.mimeType, attachment.mimeType),
+      bytes: read.bytes,
+    });
+  }
+  return staged;
+}
 
 export interface BoardGetArgs {
   projectId: string | null;
@@ -45,6 +101,7 @@ export interface QuickAddArgs {
   status: TaskStatus;
   taskType?: TaskType;
   triggerIds: string[];
+  attachments?: QuickAddAttachment[];
 }
 
 export interface MoveTaskArgs {
@@ -379,6 +436,11 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
           "Choose a default provider and model in Settings before starting threads.",
         );
       }
+      const stagedAttachments = await stageAttachments(
+        bb,
+        bbProject.id,
+        input.attachments ?? [],
+      );
       if (project === null) {
         project = await tasks.createProject({
           name: bbProject.name,
@@ -399,6 +461,19 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       store.setTaskType(task.id, taskType);
       store.setTaskPromptMentions(task.id, prompt.mentions);
 
+      const attachmentErrors: AttachmentFailure[] = [];
+      for (const attachment of stagedAttachments) {
+        try {
+          await tasks.uploadAttachment(task.id, attachment);
+        } catch (cause) {
+          const message = errorMessage(cause).slice(0, 500);
+          attachmentErrors.push({ name: attachment.name, error: message });
+          bb.log.warn(
+            `could not attach ${attachment.name} to ${task.key}: ${message}`,
+          );
+        }
+      }
+
       const runs: BoardRun[] = [];
       if (selected.length > 0) {
         for (const trigger of selected) {
@@ -418,7 +493,11 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         }
       }
       bb.realtime.publish("board-changed", { projectId: bbProject.id });
-      return { task: summarizeTask(task, taskType), runs };
+      return {
+        task: summarizeTask(task, taskType),
+        runs,
+        ...(attachmentErrors.length === 0 ? {} : { attachmentErrors }),
+      };
     });
 
   const moveTask = (input: MoveTaskArgs) =>

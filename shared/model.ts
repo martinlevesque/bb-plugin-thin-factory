@@ -35,6 +35,9 @@ export type TaskType = (typeof TASK_TYPES)[number];
 
 export const DEFAULT_TASK_TYPE: TaskType = "task";
 
+export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+export const MAX_ATTACHMENT_LIMIT_LABEL = "25 MB";
+
 export function multipleLinkedTasksProjectsMessage(tasksProjects: readonly string[]): string {
   return `This BB project has multiple linked Tasks projects: ${tasksProjects.join(", ")}. Unlink all but one in Tasks.`;
 }
@@ -164,9 +167,22 @@ export interface TaskSummary {
   taskType: TaskType;
 }
 
+export interface QuickAddAttachment {
+  path: string;
+  name: string;
+  mimeType?: string;
+  sizeBytes?: number;
+}
+
+export interface AttachmentFailure {
+  name: string;
+  error: string;
+}
+
 export interface MutationResult {
   task: TaskSummary;
   runs: BoardRun[];
+  attachmentErrors?: AttachmentFailure[];
 }
 
 export function defaultConfig(): ThinFactoryConfig {

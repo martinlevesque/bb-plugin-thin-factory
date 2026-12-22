@@ -2,7 +2,7 @@ Thin Factory gives BB projects a Kanban board where status changes start agent t
 
 ## What you get
 
-- Quick-add creates official Tasks records and links a tracker to the selected BB project when needed.
+- Quick-add creates official Tasks records, attaches files with **+ → Attach files**, and links a tracker to the selected BB project when needed.
 - Drag-and-drop columns, inline rename, direct Tasks links, and live worker indicators keep work and runs together.
 - Triggers match Documentation, Task, Bug, PR Review, Research, or Investigation work. Multiple triggers can start different workers for one transition.
 - Each trigger uses your provider, model, reasoning, service-tier, and permission defaults, with Plan or Build mode and a worktree or project-checkout environment.

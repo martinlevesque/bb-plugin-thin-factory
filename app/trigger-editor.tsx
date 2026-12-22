@@ -1,4 +1,3 @@
-import { useMemo } from "react";
 import {
   TASK_TYPES,
   THREAD_MODES,
@@ -10,18 +9,13 @@ import {
   type TriggerEnvironment,
 } from "../shared/model";
 import {
-  promptMentionDisplayText,
-  promptMentionToken,
-  reconcilePromptMentions,
-  removePromptMention,
-} from "../shared/prompt";
-import {
   TASK_TYPE_COLORS,
   TASK_TYPE_LABELS,
   THREAD_MODE_LABELS,
   TRIGGER_ENVIRONMENT_LABELS,
 } from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
+import { MentionChips } from "./components/mention-chips";
 import { SkillMentionTextarea } from "./components/skill-mention-textarea";
 import { TaskTypeGlyph } from "./components/task-type";
 
@@ -40,10 +34,6 @@ export function TriggerEditor({
   onChange: (next: Trigger) => void;
   onRemove: () => void;
 }) {
-  const validMentions = useMemo(
-    () => reconcilePromptMentions(trigger.prompt.text, trigger.prompt.mentions),
-    [trigger.prompt],
-  );
   return (
     <div className="space-y-1.5 rounded-md border border-border p-2">
       <div className="flex items-center gap-1.5">
@@ -133,34 +123,10 @@ export function TriggerEditor({
         onValueChange={(prompt) => onChange({ ...trigger, prompt })}
         className={TEXTAREA_CLASS}
       />
-      {validMentions.length > 0 ? (
-        <div className="flex flex-wrap gap-1">
-          {validMentions.map((mention) => {
-            const token = promptMentionToken(mention.resource);
-            const name =
-              mention.resource.kind === "thread" ? mention.resource.label : mention.resource.name;
-            const kind = mention.resource.kind === "thread" ? "thread" : "skill";
-            return (
-              <span
-                key={`${mention.start}:${mention.end}:${token}`}
-                className="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-xs font-medium"
-              >
-                {promptMentionDisplayText(mention.resource)}
-                <button
-                  type="button"
-                  aria-label={`Remove ${kind} ${name}`}
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() =>
-                    onChange({ ...trigger, prompt: removePromptMention(trigger.prompt, mention) })
-                  }
-                >
-                  ×
-                </button>
-              </span>
-            );
-          })}
-        </div>
-      ) : null}
+      <MentionChips
+        prompt={trigger.prompt}
+        onChange={(prompt) => onChange({ ...trigger, prompt })}
+      />
       <label className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
         <input
           type="checkbox"

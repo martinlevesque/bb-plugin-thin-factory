@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
+import { useRealtime, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../server/contract";
 import {
   enabledStatusesInOrder,
   isDefaultsReady,
   multipleLinkedTasksProjectsMessage,
+  type AttachmentFailure,
   type BoardData,
   type BoardRun,
   type BoardTask,
   type PromptDraft,
+  type QuickAddAttachment,
   type TaskStatus,
   type TaskType,
   type ThinFactoryConfig,
@@ -22,6 +24,7 @@ export interface QuickAddInput {
   status: TaskStatus;
   taskType: TaskType;
   triggerIds: string[];
+  attachments: File[];
 }
 
 function runNotice(action: string, runs: BoardRun[]): string {
@@ -33,8 +36,15 @@ function runNotice(action: string, runs: BoardRun[]): string {
   return parts.join(" · ");
 }
 
+function attachmentFailureNotice(errors: readonly AttachmentFailure[]): string {
+  if (errors.length === 0) return "";
+  const details = errors.map((entry) => `${entry.name} (${entry.error})`).join(", ");
+  return `${errors.length} attachment${errors.length === 1 ? "" : "s"} failed: ${details}`;
+}
+
 export function useBoardState(contextProjectId: string | null) {
   const rpc = useRpc<typeof rpcContract>();
+  const sdk = useSdk();
 
   const [config, setConfig] = useState<ThinFactoryConfig | null>(null);
   const [board, setBoard] = useState<BoardData | null>(null);
@@ -160,6 +170,24 @@ export function useBoardState(contextProjectId: string | null) {
         setActionError(projectLinkError ?? "Choose a BB project first.");
         return false;
       }
+      const uploadedAttachments: QuickAddAttachment[] = [];
+      for (const file of input.attachments) {
+        try {
+          const uploaded = await sdk.projects.attachments.upload({
+            projectId: selectedProjectId,
+            clientFile: file,
+          });
+          uploadedAttachments.push({
+            path: uploaded.path,
+            name: uploaded.name.trim() || file.name,
+            ...(uploaded.mimeType === undefined ? {} : { mimeType: uploaded.mimeType }),
+            sizeBytes: uploaded.sizeBytes,
+          });
+        } catch (cause) {
+          setActionError(`Could not upload "${file.name}": ${errorMessage(cause)}`);
+          return false;
+        }
+      }
       try {
         const result = await rpc.call("quick_add", {
           projectId: selectedProjectId,
@@ -167,8 +195,12 @@ export function useBoardState(contextProjectId: string | null) {
           status: input.status,
           taskType: input.taskType,
           triggerIds: input.triggerIds,
+          attachments: uploadedAttachments,
         });
-        setNotice(runNotice(`Created ${result.task.key}`, result.runs));
+        const parts = [runNotice(`Created ${result.task.key}`, result.runs)];
+        const attachmentNotice = attachmentFailureNotice(result.attachmentErrors ?? []);
+        if (attachmentNotice !== "") parts.push(attachmentNotice);
+        setNotice(parts.join(" · "));
         await refreshBoard(selectedProjectId);
         return true;
       } catch (cause) {
@@ -176,7 +208,7 @@ export function useBoardState(contextProjectId: string | null) {
         return false;
       }
     },
-    [canCreate, projectLinkError, refreshBoard, rpc, selectedProjectId],
+    [canCreate, projectLinkError, refreshBoard, rpc, sdk, selectedProjectId],
   );
 
   const moveTask = useCallback(

@@ -96,7 +96,8 @@ export function buildTaskContext(
   parts.push(
     [
       "Use the Tasks plugin for task context and progress notes:",
-      `- \`bb tasks show ${task.key}\` reads its full details and comments.`,
+      `- \`bb tasks show ${task.key}\` reads its full details, comments, and attachments.`,
+      `- \`bb tasks attachment get <attachment-id> --out <path>\` downloads a task attachment.`,
       `- \`bb tasks comment ${task.key} --body "..."\` leaves progress notes or questions.`,
       "- Do not change the task's status; leave it in its current status.",
     ].join("\n"),
