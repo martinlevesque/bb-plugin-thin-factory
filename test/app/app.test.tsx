@@ -1888,6 +1888,26 @@ describe("Thin Factory settings", () => {
     });
   });
 
+  describe("trigger status blocks", () => {
+    let slot: RenderedSlot;
+
+    beforeEach(async () => {
+      slot = mountSettingsWith(makeConfig());
+      await slot.findByText("Triggers");
+    });
+
+    it("uses larger headings to identify each status", () => {
+      for (const status of ["Backlog", "To do", "In progress", "In review", "Done", "Canceled"]) {
+        const addButton = slot.getByRole("button", { name: `Add trigger for ${status}` });
+        const heading = addButton.previousElementSibling as HTMLElement;
+
+        expect(heading.textContent).toBe(status);
+        expect(heading.className).toContain("text-lg");
+        expect(heading.className).toContain("font-semibold");
+      }
+    });
+  });
+
   describe("trigger editing", () => {
     describe("adding a trigger", () => {
       let slot: RenderedSlot;

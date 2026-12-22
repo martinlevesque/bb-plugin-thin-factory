@@ -330,7 +330,7 @@ export function ThinFactorySettings() {
         {enabledOrder.map((status) => (
           <div key={status} className="space-y-2 rounded-lg border border-border p-2.5">
             <div className="flex items-center justify-between gap-2">
-              <div className="text-sm font-medium">{STATUS_LABELS[status]}</div>
+              <div className="text-lg font-semibold">{STATUS_LABELS[status]}</div>
               <button
                 type="button"
                 className={SECONDARY_BUTTON_SMALL}
