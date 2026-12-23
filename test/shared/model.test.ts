@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  ANY_TASK_TYPE,
   DEFAULT_TASK_TYPE,
   TASK_TYPES,
+  TRIGGER_TASK_TYPES,
   enabledStatusesInOrder,
   isDefaultsReady,
+  isTaskType,
+  isTriggerTaskType,
   taskTypeOrDefault,
+  triggerMatchesTaskType,
+  triggersForTaskType,
 } from "../../shared/model";
-import { makeConfig } from "../fixtures";
+import { makeConfig, makeTrigger } from "../fixtures";
 
 describe("task type constants", () => {
   it("defines the supported task types with documentation first", () => {
@@ -22,6 +28,59 @@ describe("task type constants", () => {
 
   it("defines the default task type", () => {
     expect(DEFAULT_TASK_TYPE).toBe("task");
+  });
+
+  it("keeps any out of concrete task types", () => {
+    expect(isTaskType(ANY_TASK_TYPE)).toBe(false);
+  });
+});
+
+describe("trigger task types", () => {
+  it("includes any alongside every concrete task type", () => {
+    expect(TRIGGER_TASK_TYPES).toEqual([ANY_TASK_TYPE, ...TASK_TYPES]);
+  });
+
+  it("recognizes any as a trigger task type", () => {
+    expect(isTriggerTaskType(ANY_TASK_TYPE)).toBe(true);
+  });
+});
+
+describe("triggerMatchesTaskType", () => {
+  it("matches an Any trigger for every concrete task type", () => {
+    for (const taskType of TASK_TYPES) {
+      expect(triggerMatchesTaskType(ANY_TASK_TYPE, taskType)).toBe(true);
+    }
+  });
+
+  it("matches an exact trigger only for its own task type", () => {
+    expect(triggerMatchesTaskType("bug", "bug")).toBe(true);
+    expect(triggerMatchesTaskType("bug", "task")).toBe(false);
+  });
+});
+
+describe("triggersForTaskType", () => {
+  it("combines Any and exact triggers in configuration order", () => {
+    const triggers = [
+      makeTrigger({ id: "any-plan", taskType: "any" }),
+      makeTrigger({ id: "task-plan", taskType: "task" }),
+      makeTrigger({ id: "bug-fix", taskType: "bug" }),
+    ];
+
+    expect(triggersForTaskType(triggers, "bug").map((trigger) => trigger.id)).toEqual([
+      "any-plan",
+      "bug-fix",
+    ]);
+  });
+
+  it("returns only Any triggers when no exact trigger matches", () => {
+    const triggers = [
+      makeTrigger({ id: "any-plan", taskType: "any" }),
+      makeTrigger({ id: "bug-fix", taskType: "bug" }),
+    ];
+
+    expect(triggersForTaskType(triggers, "research").map((trigger) => trigger.id)).toEqual([
+      "any-plan",
+    ]);
   });
 });
 

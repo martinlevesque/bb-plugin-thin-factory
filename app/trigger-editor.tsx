@@ -1,12 +1,16 @@
 import {
-  TASK_TYPES,
   THREAD_MODES,
+  TRIGGER_TASK_TYPES,
   type SkillOption,
-  type TaskType,
   type ThreadMode,
   type Trigger,
+  type TriggerTaskType,
 } from "../shared/model";
-import { TASK_TYPE_COLORS, TASK_TYPE_LABELS, THREAD_MODE_LABELS } from "./labels";
+import {
+  THREAD_MODE_LABELS,
+  TRIGGER_TASK_TYPE_COLORS,
+  TRIGGER_TASK_TYPE_LABELS,
+} from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
 import { MentionChips } from "./components/mention-chips";
 import { SkillMentionTextarea } from "./components/skill-mention-textarea";
@@ -33,7 +37,7 @@ export function TriggerEditor({
       <div className="flex items-center gap-1.5">
         <span
           aria-hidden="true"
-          style={{ color: TASK_TYPE_COLORS[trigger.taskType] }}
+          style={{ color: TRIGGER_TASK_TYPE_COLORS[trigger.taskType] }}
           className="inline-flex shrink-0"
         >
           <TaskTypeGlyph taskType={trigger.taskType} />
@@ -42,13 +46,13 @@ export function TriggerEditor({
           aria-label={`${statusLabel} trigger ${index + 1} task type`}
           value={trigger.taskType}
           onChange={(event) =>
-            onChange({ ...trigger, taskType: event.target.value as TaskType })
+            onChange({ ...trigger, taskType: event.target.value as TriggerTaskType })
           }
           className={`${SELECT_CLASS} text-xs`}
         >
-          {TASK_TYPES.map((taskType) => (
+          {TRIGGER_TASK_TYPES.map((taskType) => (
             <option key={taskType} value={taskType}>
-              {TASK_TYPE_LABELS[taskType]}
+              {TRIGGER_TASK_TYPE_LABELS[taskType]}
             </option>
           ))}
         </select>

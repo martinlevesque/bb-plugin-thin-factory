@@ -18,7 +18,7 @@ import {
 } from "../shared/model";
 import { reconcilePromptMentions, taskTitleFromPrompt } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
-import { STATUS_LABELS } from "./labels";
+import { STATUS_LABELS, TASK_TYPE_LABELS } from "./labels";
 
 export interface QuickAddInput {
   prompt: PromptDraft;
@@ -290,6 +290,27 @@ export function useBoardState(contextProjectId: string | null) {
     [refreshBoard, rpc],
   );
 
+  const setTaskType = useCallback(
+    async (task: BoardTask, taskType: TaskType): Promise<boolean> => {
+      setActionError(null);
+      setNotice(null);
+      if (taskType === task.taskType) return true;
+      try {
+        const result = await rpc.call("set_task_type", { taskId: task.id, taskType });
+        setNotice(
+          `Changed ${result.task.key} type to ${TASK_TYPE_LABELS[result.task.taskType]}`,
+        );
+        await refreshBoard(selectedProjectRef.current);
+        return true;
+      } catch (cause) {
+        setActionError(errorMessage(cause));
+        await refreshBoard(selectedProjectRef.current);
+        return false;
+      }
+    },
+    [refreshBoard, rpc],
+  );
+
   const unarchiveTask = useCallback(
     async (task: BoardTask) => {
       setActionError(null);
@@ -327,6 +348,7 @@ export function useBoardState(contextProjectId: string | null) {
     runTask,
     moveTask,
     renameTask,
+    setTaskType,
     unarchiveTask,
   };
 }

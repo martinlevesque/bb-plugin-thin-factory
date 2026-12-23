@@ -33,6 +33,12 @@ export const TASK_TYPES = [
 
 export type TaskType = (typeof TASK_TYPES)[number];
 
+export const ANY_TASK_TYPE = "any" as const;
+
+export const TRIGGER_TASK_TYPES = [ANY_TASK_TYPE, ...TASK_TYPES] as const;
+
+export type TriggerTaskType = TaskType | typeof ANY_TASK_TYPE;
+
 export const DEFAULT_TASK_TYPE: TaskType = "task";
 
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -48,6 +54,26 @@ export function isTaskType(value: unknown): value is TaskType {
 
 export function taskTypeOrDefault(value: unknown): TaskType {
   return isTaskType(value) ? value : DEFAULT_TASK_TYPE;
+}
+
+export function isTriggerTaskType(value: unknown): value is TriggerTaskType {
+  return (
+    typeof value === "string" && (TRIGGER_TASK_TYPES as readonly string[]).includes(value)
+  );
+}
+
+export function triggerMatchesTaskType(
+  triggerType: TriggerTaskType,
+  taskType: TaskType,
+): boolean {
+  return triggerType === ANY_TASK_TYPE || triggerType === taskType;
+}
+
+export function triggersForTaskType(
+  triggers: readonly Trigger[],
+  taskType: TaskType,
+): Trigger[] {
+  return triggers.filter((trigger) => triggerMatchesTaskType(trigger.taskType, taskType));
 }
 
 export type SkillOrigin = "project" | "user";
@@ -97,7 +123,7 @@ export interface PromptDraft {
 export interface Trigger {
   id: string;
   name: string;
-  taskType: TaskType;
+  taskType: TriggerTaskType;
   environment: TriggerEnvironment;
   mode: ThreadMode;
   prompt: PromptDraft;

@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { experimental_usePluginId as usePluginId } from "@get-bb/plugin-sdk/app";
 import {
   DEFAULT_TASK_TYPE,
+  triggersForTaskType,
   type BoardData,
   type PromptDraft,
   type TaskStatus,
@@ -78,10 +79,7 @@ export function QuickAddForm({
   }, [config, initialStatus, initialTaskType]);
 
   const triggersForStatus = useMemo(
-    () =>
-      (config?.triggers[initialStatus] ?? []).filter(
-        (trigger) => trigger.taskType === initialTaskType,
-      ),
+    () => triggersForTaskType(config?.triggers[initialStatus] ?? [], initialTaskType),
     [config, initialStatus, initialTaskType],
   );
   const canStart = canCreate && defaultsReady;

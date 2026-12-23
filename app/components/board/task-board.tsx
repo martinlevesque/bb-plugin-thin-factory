@@ -1,5 +1,11 @@
 import { useRef, useState, type DragEvent } from "react";
-import type { BoardData, BoardTask, TaskStatus, ThinFactoryConfig } from "../../../shared/model";
+import type {
+  BoardData,
+  BoardTask,
+  TaskStatus,
+  TaskType,
+  ThinFactoryConfig,
+} from "../../../shared/model";
 import { STATUS_LABELS } from "../../labels";
 import type { RunTaskInput } from "../../use-board-state";
 import { TaskCard } from "./task-card";
@@ -13,6 +19,7 @@ interface TaskBoardProps {
   defaultsReady: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
@@ -27,6 +34,7 @@ export function TaskBoard({
   defaultsReady,
   onMoveTask,
   onRenameTask,
+  onSetTaskType,
   onRunTask,
   onUnarchiveTask,
   onOpenThread,
@@ -119,6 +127,7 @@ export function TaskBoard({
                 onDragEnd={clearDrag}
                 onMoveTask={moveTask}
                 onRenameTask={onRenameTask}
+                onSetTaskType={onSetTaskType}
                 onRunTask={onRunTask}
                 onUnarchiveTask={onUnarchiveTask}
                 onOpenThread={onOpenThread}
@@ -170,6 +179,7 @@ export function TaskBoard({
                           onDragEnd={clearDrag}
                           onMoveTask={moveTask}
                           onRenameTask={onRenameTask}
+                          onSetTaskType={onSetTaskType}
                           onRunTask={onRunTask}
                           onUnarchiveTask={onUnarchiveTask}
                           onOpenThread={onOpenThread}

@@ -1,8 +1,15 @@
-import type { ReactNode } from "react";
-import type { TaskType } from "../../shared/model";
-import { TASK_TYPE_COLORS, TASK_TYPE_LABELS } from "../labels";
+import type { HTMLAttributes, ReactNode } from "react";
+import type { TaskType, TriggerTaskType } from "../../shared/model";
+import { TASK_TYPE_LABELS, TRIGGER_TASK_TYPE_COLORS } from "../labels";
 
-const TASK_TYPE_ICONS: Record<TaskType, ReactNode> = {
+const TASK_TYPE_ICONS: Record<TriggerTaskType, ReactNode> = {
+  any: (
+    <>
+      <path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+      <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+      <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+    </>
+  ),
   documentation: (
     <>
       <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
@@ -63,7 +70,7 @@ export function TaskTypeGlyph({
   taskType,
   className = "h-3.5 w-3.5",
 }: {
-  taskType: TaskType;
+  taskType: TriggerTaskType;
   className?: string;
 }) {
   return (
@@ -82,19 +89,44 @@ export function TaskTypeGlyph({
   );
 }
 
+const TASK_TYPE_BADGE_CLASS =
+  "inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[10px] font-medium leading-none";
+
+export function TaskTypeBadgeFrame({
+  taskType,
+  className = "",
+  style,
+  children,
+  ...props
+}: {
+  taskType: TriggerTaskType;
+  children: ReactNode;
+  className?: string;
+} & Omit<HTMLAttributes<HTMLSpanElement>, "children" | "className">) {
+  const color = TRIGGER_TASK_TYPE_COLORS[taskType];
+  return (
+    <span
+      {...props}
+      className={`${TASK_TYPE_BADGE_CLASS} ${className}`.trim()}
+      style={{ ...style, color, borderColor: color }}
+    >
+      <TaskTypeGlyph taskType={taskType} className="h-3 w-3" />
+      {children}
+    </span>
+  );
+}
+
 export function TaskTypeBadge({ taskType }: { taskType: TaskType }) {
   const label = TASK_TYPE_LABELS[taskType];
   return (
-    <span
+    <TaskTypeBadgeFrame
+      taskType={taskType}
       role="img"
       aria-label={`${label} task type`}
       title={label}
       data-task-type={taskType}
-      className="inline-flex shrink-0 items-center gap-1 rounded border px-1 py-0.5 text-[10px] font-medium leading-none"
-      style={{ color: TASK_TYPE_COLORS[taskType], borderColor: TASK_TYPE_COLORS[taskType] }}
     >
-      <TaskTypeGlyph taskType={taskType} className="h-3 w-3" />
       <span>{label}</span>
-    </span>
+    </TaskTypeBadgeFrame>
   );
 }
