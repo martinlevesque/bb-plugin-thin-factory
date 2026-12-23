@@ -164,6 +164,7 @@ export interface BoardTask {
   projectId: string;
   key: string;
   title: string;
+  prompt: PromptDraft;
   status: TaskStatus;
   taskType: TaskType;
   createdAt: string;

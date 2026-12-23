@@ -131,6 +131,13 @@ export function reconcilePromptMentions(
   return result.sort((a, b) => a.start - b.start);
 }
 
+export function promptDraftsEqual(left: PromptDraft, right: PromptDraft): boolean {
+  if (left.text !== right.text) return false;
+  const leftMentions = reconcilePromptMentions(left.text, left.mentions);
+  const rightMentions = reconcilePromptMentions(right.text, right.mentions);
+  return JSON.stringify(leftMentions) === JSON.stringify(rightMentions);
+}
+
 export interface MentionQuery {
   start: number;
   end: number;

@@ -212,6 +212,7 @@ export function createTasksClient(bb: BbPluginApi) {
     async updateTask(input: {
       taskId: string;
       title?: string;
+      description?: string;
       status?: TaskStatus;
       authorName: string;
     }): Promise<TasksTask> {
@@ -221,6 +222,7 @@ export function createTasksClient(bb: BbPluginApi) {
           {
             taskId: input.taskId,
             ...(input.title === undefined ? {} : { title: input.title }),
+            ...(input.description === undefined ? {} : { description: input.description }),
             ...(input.status === undefined ? {} : { status: input.status }),
             authorName: input.authorName,
           },

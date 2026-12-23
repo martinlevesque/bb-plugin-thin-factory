@@ -8,7 +8,7 @@ Thin Factory connects the official **Tasks** plugin to BB's agent workflows. Wri
 
 ## What you get
 
-- **A Kanban board for agent work.** Move tasks between enabled statuses by drag-and-drop or from each task's status selector, rename or reclassify them inline, and open the full record in Tasks.
+- **A Kanban board for agent work.** Move tasks between enabled statuses by drag-and-drop or from each task's status selector, edit their prompts with skill and thread mentions, reclassify them, and open the full record in Tasks.
 - **Quick-add that keeps work connected.** Describe a task, choose its initial status and type, attach files, and create it without leaving the board. Files are attached to the Tasks task so workers and reviewers can fetch them. Thin Factory uses the Tasks tracker linked to the selected BB project, or creates and links one for you.
 - **Multiple thread templates on status changes.** Define multiple reusable thread templates—called triggers in Settings—for each status. When a task enters that status, every template matching its task type—or configured for **Any task type**—can start a separate agent thread.
 - **Control over every run.** Use your default provider, model, reasoning level, service tier, and permission mode. Each trigger can start a Plan or Build thread in a managed worktree or the project checkout.

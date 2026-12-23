@@ -3,13 +3,18 @@ import { UrlLink } from "@get-bb/plugin-sdk/app";
 import {
   TASK_TYPES,
   type BoardTask,
+  type PromptDraft,
   type TaskStatus,
   type TaskType,
 } from "../../../shared/model";
+import { promptDraftsEqual, reconcilePromptMentions } from "../../../shared/prompt";
 import type { RunTaskInput } from "../../use-board-state";
 import { SECONDARY_BUTTON_SMALL, SELECT_SMALL_CLASS, TEXTAREA_CLASS } from "../../styles";
 import { STATUS_LABELS, TASK_TYPE_LABELS } from "../../labels";
+import { usePromptMentionOptions } from "../../use-prompt-mention-options";
+import { MentionChips } from "../mention-chips";
 import { ModalDialog } from "../modal-dialog";
+import { PromptMentionTextarea } from "../skill-mention-textarea";
 import { RunChip } from "../run-chip";
 import { TaskTypeBadge, TaskTypeBadgeFrame } from "../task-type";
 import { ManualRunDialog } from "./manual-run-dialog";
@@ -24,7 +29,7 @@ interface TaskCardProps {
   onDragStart: (taskId: string) => void;
   onDragEnd: () => void;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
-  onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onEditTask: (task: BoardTask, prompt: PromptDraft) => Promise<boolean>;
   onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
@@ -35,57 +40,71 @@ function taskInTasksHref(taskKey: string): string {
   return `/plugins/tasks/tasks/task/${encodeURIComponent(taskKey)}`;
 }
 
-interface RenameTaskDialogProps {
+interface EditTaskDialogProps {
   task: BoardTask;
-  draftTitle: string;
+  draftPrompt: PromptDraft;
   saving: boolean;
-  onDraftTitleChange: (title: string) => void;
+  onDraftPromptChange: (prompt: PromptDraft) => void;
   onCancel: () => void;
   onSave: () => Promise<void>;
 }
 
-function RenameTaskDialog({
+function EditTaskDialog({
   task,
-  draftTitle,
+  draftPrompt,
   saving,
-  onDraftTitleChange,
+  onDraftPromptChange,
   onCancel,
   onSave,
-}: RenameTaskDialogProps) {
+}: EditTaskDialogProps) {
+  const [voiceActive, setVoiceActive] = useState(false);
+  const { skills, threads, skillsError, threadsError } = usePromptMentionOptions();
+
+  const save = () => {
+    if (!voiceActive) void onSave();
+  };
+
   return (
     <ModalDialog
-      label={`Rename task ${task.key}`}
+      label={`Edit task ${task.key}`}
       onCancel={onCancel}
       cancelDisabled={saving}
+      className="max-w-lg"
     >
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          void onSave();
+          save();
         }}
         className="space-y-3"
       >
-        <h2 className="text-sm font-medium">Rename {task.key}</h2>
-        <textarea
+        <h2 className="text-sm font-medium">Edit {task.key}</h2>
+        <PromptMentionTextarea
           autoFocus
-          aria-label={`Task title for ${task.key}`}
+          aria-label={`Task prompt for ${task.key}`}
+          role="textbox"
           rows={3}
-          value={draftTitle}
+          placeholder="Describe the task… Type / for a skill or @ for a thread."
+          skills={skills}
+          threads={threads}
+          value={draftPrompt}
           disabled={saving}
-          onChange={(event) => onDraftTitleChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void onSave();
-            }
-          }}
+          onValueChange={onDraftPromptChange}
+          onVoiceInputActiveChange={setVoiceActive}
           className={TEXTAREA_CLASS}
         />
+        <MentionChips prompt={draftPrompt} onChange={onDraftPromptChange} />
+        {skillsError === null ? null : (
+          <p className="text-xs text-destructive">Skills unavailable: {skillsError}</p>
+        )}
+        {threadsError === null ? null : (
+          <p className="text-xs text-destructive">Threads unavailable: {threadsError}</p>
+        )}
         <div className="flex items-center justify-end gap-1.5">
           <button
             type="submit"
             className={SECONDARY_BUTTON_SMALL}
-            disabled={saving || draftTitle.trim() === ""}
+            disabled={saving || voiceActive || draftPrompt.text.trim() === ""}
           >
             {saving ? "Saving…" : "Save"}
           </button>
@@ -113,39 +132,43 @@ export function TaskCard({
   onDragStart,
   onDragEnd,
   onMoveTask,
-  onRenameTask,
+  onEditTask,
   onSetTaskType,
   onRunTask,
   onUnarchiveTask,
   onOpenThread,
 }: TaskCardProps) {
-  const [renaming, setRenaming] = useState(false);
+  const [editing, setEditing] = useState(false);
   const [addingRun, setAddingRun] = useState(false);
   const [updatingType, setUpdatingType] = useState(false);
-  const [draftTitle, setDraftTitle] = useState(task.title);
+  const [draftPrompt, setDraftPrompt] = useState(task.prompt);
   const [saving, setSaving] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
 
-  const startRenaming = () => {
-    setDraftTitle(task.title);
-    setRenaming(true);
+  const startEditing = () => {
+    setDraftPrompt(task.prompt);
+    setEditing(true);
   };
 
-  const cancelRenaming = () => {
-    setDraftTitle(task.title);
-    setRenaming(false);
+  const cancelEditing = () => {
+    setDraftPrompt(task.prompt);
+    setEditing(false);
   };
 
-  const rename = async () => {
-    const title = draftTitle.trim();
-    if (title === "" || saving) return;
-    if (title === task.title) {
-      setRenaming(false);
+  const edit = async () => {
+    const text = draftPrompt.text.trim();
+    if (text === "" || saving) return;
+    const prompt = {
+      text,
+      mentions: reconcilePromptMentions(text, draftPrompt.mentions),
+    };
+    if (promptDraftsEqual(prompt, task.prompt)) {
+      setEditing(false);
       return;
     }
     setSaving(true);
     try {
-      if (await onRenameTask(task, title)) setRenaming(false);
+      if (await onEditTask(task, prompt)) setEditing(false);
     } finally {
       setSaving(false);
     }
@@ -173,9 +196,9 @@ export function TaskCard({
 
   return (
     <article
-      draggable={!archived && !movingDisabled && !renaming && !addingRun && !updatingType}
+      draggable={!archived && !movingDisabled && !editing && !addingRun && !updatingType}
       onDragStart={(event) => {
-        if (archived || movingDisabled || renaming || addingRun || updatingType) {
+        if (archived || movingDisabled || editing || addingRun || updatingType) {
           event.preventDefault();
           return;
         }
@@ -185,7 +208,7 @@ export function TaskCard({
       }}
       onDragEnd={onDragEnd}
       className={`space-y-1.5 rounded-md border border-border p-2 transition-opacity ${
-        archived || movingDisabled || renaming || addingRun || updatingType
+        archived || movingDisabled || editing || addingRun || updatingType
           ? ""
           : "cursor-grab active:cursor-grabbing"
       } ${dragging ? "opacity-50" : ""}`}
@@ -229,7 +252,7 @@ export function TaskCard({
               aria-label={`Task type for ${task.key}`}
               value={task.taskType}
               data-task-type={task.taskType}
-              disabled={movingDisabled || renaming || addingRun || updatingType}
+              disabled={movingDisabled || editing || addingRun || updatingType}
               onChange={(event) => {
                 const nextTaskType = event.target.value as TaskType;
                 if (nextTaskType !== task.taskType) void updateTaskType(nextTaskType);
@@ -263,7 +286,7 @@ export function TaskCard({
             <select
               aria-label={`Status for ${task.key}`}
               value={task.status}
-              disabled={movingDisabled || renaming || addingRun}
+              disabled={movingDisabled || editing || addingRun}
               onChange={(event) => {
                 const nextStatus = event.target.value as TaskStatus;
                 if (nextStatus === task.status) return;
@@ -284,9 +307,9 @@ export function TaskCard({
             </select>
             <button
               type="button"
-              aria-label={`Rename task ${task.key}`}
-              title="Rename task"
-              onClick={startRenaming}
+              aria-label={`Edit task ${task.key}`}
+              title="Edit task"
+              onClick={startEditing}
               className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <svg
@@ -323,14 +346,14 @@ export function TaskCard({
           )}
         </div>
       ) : null}
-      {renaming && !archived ? (
-        <RenameTaskDialog
+      {editing && !archived ? (
+        <EditTaskDialog
           task={task}
-          draftTitle={draftTitle}
+          draftPrompt={draftPrompt}
           saving={saving}
-          onDraftTitleChange={setDraftTitle}
-          onCancel={cancelRenaming}
-          onSave={rename}
+          onDraftPromptChange={setDraftPrompt}
+          onCancel={cancelEditing}
+          onSave={edit}
         />
       ) : null}
       {addingRun && !archived ? (

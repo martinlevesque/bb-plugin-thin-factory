@@ -2,6 +2,7 @@ import { useRef, useState, type DragEvent } from "react";
 import type {
   BoardData,
   BoardTask,
+  PromptDraft,
   TaskStatus,
   TaskType,
   ThinFactoryConfig,
@@ -18,7 +19,7 @@ interface TaskBoardProps {
   showArchived: boolean;
   defaultsReady: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
-  onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onEditTask: (task: BoardTask, prompt: PromptDraft) => Promise<boolean>;
   onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
@@ -33,7 +34,7 @@ export function TaskBoard({
   showArchived,
   defaultsReady,
   onMoveTask,
-  onRenameTask,
+  onEditTask,
   onSetTaskType,
   onRunTask,
   onUnarchiveTask,
@@ -126,7 +127,7 @@ export function TaskBoard({
                 onDragStart={setDraggedTaskId}
                 onDragEnd={clearDrag}
                 onMoveTask={moveTask}
-                onRenameTask={onRenameTask}
+                onEditTask={onEditTask}
                 onSetTaskType={onSetTaskType}
                 onRunTask={onRunTask}
                 onUnarchiveTask={onUnarchiveTask}
@@ -178,7 +179,7 @@ export function TaskBoard({
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
                           onMoveTask={moveTask}
-                          onRenameTask={onRenameTask}
+                          onEditTask={onEditTask}
                           onSetTaskType={onSetTaskType}
                           onRunTask={onRunTask}
                           onUnarchiveTask={onUnarchiveTask}

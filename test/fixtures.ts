@@ -121,6 +121,7 @@ export function makeBoardTask(overrides: Partial<BoardTask> = {}): BoardTask {
     projectId: "proj_1",
     key: "TFT-1",
     title: "Fix login",
+    prompt: { text: "Fix login", mentions: [] },
     status: "todo",
     taskType: "task",
     createdAt: "2026-01-01T00:00:00.000Z",

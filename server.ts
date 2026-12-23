@@ -13,7 +13,7 @@ export default async function plugin(bb: BbPluginApi) {
     quick_add: (input) => core.quickAdd(input),
     run_task: (input) => core.runTask(input),
     move_task: (input) => core.moveTask(input),
-    rename_task: async (input) => ({ task: await core.renameTask(input) }),
+    edit_task: async (input) => ({ task: await core.editTask(input) }),
     set_task_type: async (input) => ({ task: await core.setTaskType(input) }),
     unarchive_task: async (input) => ({ task: await core.unarchiveTask(input) }),
   });
