@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
-import type { BoardTask } from "../../../shared/model";
+import type { BoardTask, TaskStatus } from "../../../shared/model";
 import type { RunTaskInput } from "../../use-board-state";
-import { SECONDARY_BUTTON_SMALL, TEXTAREA_CLASS } from "../../styles";
+import { SECONDARY_BUTTON_SMALL, SELECT_SMALL_CLASS, TEXTAREA_CLASS } from "../../styles";
 import { STATUS_LABELS } from "../../labels";
 import { ModalDialog } from "../modal-dialog";
 import { RunChip } from "../run-chip";
@@ -14,9 +14,11 @@ interface TaskCardProps {
   archived: boolean;
   dragging: boolean;
   movingDisabled: boolean;
+  enabledStatuses: readonly TaskStatus[];
   defaultsReady: boolean;
   onDragStart: (taskId: string) => void;
   onDragEnd: () => void;
+  onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
@@ -100,9 +102,11 @@ export function TaskCard({
   archived,
   dragging,
   movingDisabled,
+  enabledStatuses,
   defaultsReady,
   onDragStart,
   onDragEnd,
+  onMoveTask,
   onRenameTask,
   onRunTask,
   onUnarchiveTask,
@@ -213,27 +217,51 @@ export function TaskCard({
             {unarchiving ? "Unarchiving…" : "Unarchive"}
           </button>
         ) : (
-          <button
-            type="button"
-            aria-label={`Rename task ${task.key}`}
-            title="Rename task"
-            onClick={startRenaming}
-            className="ml-auto inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <svg
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth={2}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              aria-hidden="true"
-              className="h-3.5 w-3.5"
+          <>
+            <select
+              aria-label={`Status for ${task.key}`}
+              value={task.status}
+              disabled={movingDisabled || renaming || addingRun}
+              onChange={(event) => {
+                const nextStatus = event.target.value as TaskStatus;
+                if (nextStatus === task.status) return;
+                void onMoveTask(task, nextStatus);
+              }}
+              className={`${SELECT_SMALL_CLASS} ml-auto max-w-[8.5rem]`}
             >
-              <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
-              <path d="m15 5 4 4" />
-            </svg>
-          </button>
+              <option value={task.status} disabled>
+                {STATUS_LABELS[task.status]}
+              </option>
+              {enabledStatuses
+                .filter((status) => status !== task.status)
+                .map((status) => (
+                  <option key={status} value={status}>
+                    {STATUS_LABELS[status]}
+                  </option>
+                ))}
+            </select>
+            <button
+              type="button"
+              aria-label={`Rename task ${task.key}`}
+              title="Rename task"
+              onClick={startRenaming}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                className="h-3.5 w-3.5"
+              >
+                <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                <path d="m15 5 4 4" />
+              </svg>
+            </button>
+          </>
         )}
       </div>
       {!archived || task.runs.length > 0 ? (

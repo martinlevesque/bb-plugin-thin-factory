@@ -1,4 +1,4 @@
-import { useState, type DragEvent } from "react";
+import { useRef, useState, type DragEvent } from "react";
 import type { BoardData, BoardTask, TaskStatus, ThinFactoryConfig } from "../../../shared/model";
 import { STATUS_LABELS } from "../../labels";
 import type { RunTaskInput } from "../../use-board-state";
@@ -32,6 +32,7 @@ export function TaskBoard({
   onOpenThread,
 }: TaskBoardProps) {
   const [movingTaskId, setMovingTaskId] = useState<string | null>(null);
+  const movingTaskRef = useRef(false);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<TaskStatus | null>(null);
   const draggedTask =
@@ -40,11 +41,13 @@ export function TaskBoard({
       : (board?.tasks.find((task) => task.id === draggedTaskId) ?? null);
 
   const moveTask = async (task: BoardTask, status: TaskStatus) => {
-    if (movingTaskId !== null || status === task.status) return;
+    if (movingTaskRef.current || status === task.status) return;
+    movingTaskRef.current = true;
     setMovingTaskId(task.id);
     try {
       await onMoveTask(task, status);
     } finally {
+      movingTaskRef.current = false;
       setMovingTaskId(null);
     }
   };
@@ -110,9 +113,11 @@ export function TaskBoard({
                 archived
                 dragging={false}
                 movingDisabled
+                enabledStatuses={enabledStatuses}
                 defaultsReady={defaultsReady}
                 onDragStart={setDraggedTaskId}
                 onDragEnd={clearDrag}
+                onMoveTask={moveTask}
                 onRenameTask={onRenameTask}
                 onRunTask={onRunTask}
                 onUnarchiveTask={onUnarchiveTask}
@@ -159,9 +164,11 @@ export function TaskBoard({
                           archived={false}
                           dragging={draggedTaskId === task.id}
                           movingDisabled={movingTaskId !== null}
+                          enabledStatuses={enabledStatuses}
                           defaultsReady={defaultsReady}
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
+                          onMoveTask={moveTask}
                           onRenameTask={onRenameTask}
                           onRunTask={onRunTask}
                           onUnarchiveTask={onUnarchiveTask}

@@ -16,6 +16,7 @@ import {
   type BoardProject,
   type BoardTask,
   type SkillOption,
+  type TaskStatus,
   type ThinFactoryConfig,
 } from "../../shared/model";
 import {
@@ -1161,6 +1162,120 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("failed run details", () => {
+      const longError = `provider unavailable\n${"stack detail ".repeat(40)}`.trim();
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        const task = makeBoardTask({
+          id: "t1",
+          key: "TFT-1",
+          title: "Status icons",
+          status: "todo",
+          runs: [
+            makeBoardRun({
+              id: "run_failed_spawn",
+              taskId: "t1",
+              taskKey: "TFT-1",
+              taskTitle: "Status icons",
+              taskStatus: "todo",
+              triggerId: "s4",
+              triggerName: "Spawn failed",
+              threadId: null,
+              state: "failed",
+              error: longError,
+              createdAt: 1,
+            }),
+            makeBoardRun({
+              id: "run_failed_thread",
+              taskId: "t1",
+              taskKey: "TFT-1",
+              taskTitle: "Status icons",
+              taskStatus: "todo",
+              triggerId: "s3",
+              triggerName: "Errored",
+              threadId: "thr_failed",
+              state: "started",
+              error: null,
+              createdAt: 2,
+            }),
+          ],
+        });
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          tasks: [task],
+          threads: {
+            thr_failed: makeThreadState("error"),
+          },
+        });
+        await slot.findByText("Status icons");
+      });
+
+      const openFailureDialog = async (triggerName: string) => {
+        fireEvent.click(
+          slot.getByRole("button", {
+            name: `Show failure details for ${triggerName} on TFT-1`,
+          }),
+        );
+        return slot.findByRole("dialog", {
+          name: `Failure details for ${triggerName}`,
+        });
+      };
+
+      it("renders failed runs as interactive buttons", () => {
+        expect(
+          slot.getByRole("button", {
+            name: "Show failure details for Spawn failed on TFT-1",
+          }).getAttribute("aria-haspopup"),
+        ).toBe("dialog");
+        expect(
+          slot.getByRole("button", {
+            name: "Show failure details for Errored on TFT-1",
+          }),
+        ).toBeTruthy();
+      });
+
+      it("exposes trigger, task, and error details without hover", async () => {
+        const dialog = await openFailureDialog("Spawn failed");
+        expect(within(dialog).getByText("Spawn failed")).toBeTruthy();
+        expect(within(dialog).getByText("TFT-1")).toBeTruthy();
+        expect(dialog.textContent).toContain(longError);
+        expect(within(dialog).queryByRole("button", { name: "Open thread" })).toBeNull();
+      });
+
+      it("keeps long error messages readable without breaking the card layout", async () => {
+        const dialog = await openFailureDialog("Spawn failed");
+        const error = within(dialog).getByText(/provider unavailable/);
+        expect(error.className).toContain("break-words");
+        expect(error.className).toContain("whitespace-pre-wrap");
+        expect(error.className).toContain("max-h-60");
+        expect(error.className).toContain("overflow-y-auto");
+        expect(error.textContent).toBe(longError);
+      });
+
+      it("explains a failed thread without a persisted error", async () => {
+        const dialog = await openFailureDialog("Errored");
+        expect(within(dialog).getByText("The thread ended with an error.")).toBeTruthy();
+      });
+
+      it("opens the failed thread from the failure details", async () => {
+        const dialog = await openFailureDialog("Errored");
+        fireEvent.click(within(dialog).getByRole("button", { name: "Open thread" }));
+        expect(slot.inspection.navigateCalls).toEqual(
+          expect.arrayContaining([
+            { method: "toThread", threadId: "thr_failed", options: { split: true } },
+          ]),
+        );
+        expect(slot.queryByRole("dialog", { name: "Failure details for Errored" })).toBeNull();
+      });
+
+      it("closes the failure details dialog", async () => {
+        const dialog = await openFailureDialog("Errored");
+        fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+        expect(slot.queryByRole("dialog", { name: "Failure details for Errored" })).toBeNull();
+      });
+    });
+
     describe("thread links", () => {
       let slot: RenderedSlot;
 
@@ -1548,9 +1663,19 @@ describe("Thin Factory page", () => {
           expect(slot.queryByRole("dialog", { name: "Add run to TFT-1" })).toBeNull();
         });
 
-        it("displays the persisted failure on the run chip", () => {
-          const failed = slot.getByText("Review: failed");
-          expect(failed.parentElement?.getAttribute("title")).toBe("provider unavailable");
+        it("opens the persisted failure details from the run chip", async () => {
+          fireEvent.click(
+            slot.getByRole("button", {
+              name: "Show failure details for Review on TFT-1",
+            }),
+          );
+          const dialog = await slot.findByRole("dialog", {
+            name: "Failure details for Review",
+          });
+          expect(within(dialog).getByText("Review")).toBeTruthy();
+          expect(within(dialog).getByText("TFT-1")).toBeTruthy();
+          expect(within(dialog).getByText("provider unavailable")).toBeTruthy();
+          expect(within(dialog).queryByRole("button", { name: "Open thread" })).toBeNull();
         });
       });
 
@@ -1666,10 +1791,18 @@ describe("Thin Factory page", () => {
     describe("moving a task", () => {
       let slot: RenderedSlot;
       let moveCalls: Array<Record<string, unknown>>;
+      let boardCalls: number;
       let boardTasks: BoardTask[];
+      let moveGate: Promise<void> | null;
+      let releaseMove: (() => void) | null;
+      let moveError: Error | null;
 
       beforeEach(async () => {
         moveCalls = [];
+        boardCalls = 0;
+        moveGate = null;
+        releaseMove = null;
+        moveError = null;
         boardTasks = [
           makeBoardTask({
             id: "t1",
@@ -1682,13 +1815,18 @@ describe("Thin Factory page", () => {
         slot = mountBoard({
           config: makeConfig({ enabledStatuses: ["todo", "done"] }),
           rpc: {
-            board_get: () => ({
-              projects: [makeBoardProject()],
-              selectedProjectId: "proj_1",
-              tasks: boardTasks,
-            }),
-            move_task: (input) => {
+            board_get: () => {
+              boardCalls += 1;
+              return {
+                projects: [makeBoardProject()],
+                selectedProjectId: "proj_1",
+                tasks: boardTasks,
+              };
+            },
+            move_task: async (input) => {
               moveCalls.push(input as Record<string, unknown>);
+              if (moveGate !== null) await moveGate;
+              if (moveError !== null) throw moveError;
               boardTasks = boardTasks.map((task) =>
                 task.id === input.taskId ? { ...task, status: input.status } : task,
               );
@@ -1711,6 +1849,13 @@ describe("Thin Factory page", () => {
       const taskCard = () =>
         slot.getByText("Fix checkout").closest("article") as HTMLElement;
 
+      const statusSelect = () =>
+        slot.getByRole("combobox", { name: "Status for TFT-1" }) as HTMLSelectElement;
+
+      const selectStatus = (status: TaskStatus) => {
+        fireEvent.change(statusSelect(), { target: { value: status } });
+      };
+
       const dragTaskTo = (columnName: string) => {
         const dataTransfer = {
           effectAllowed: "",
@@ -1727,8 +1872,115 @@ describe("Thin Factory page", () => {
         expect(taskCard().draggable).toBe(true);
       });
 
-      it("does not render a status select", () => {
-        expect(slot.queryByRole("combobox", { name: "Status for TFT-1" })).toBeNull();
+      it("renders a labelled native status select", () => {
+        const select = statusSelect();
+        expect(select.tagName).toBe("SELECT");
+        expect(select.disabled).toBe(false);
+        expect(select.value).toBe("todo");
+      });
+
+      it("moves the task from a keyboard-focused status select", async () => {
+        const select = statusSelect();
+        select.focus();
+        expect(document.activeElement).toBe(select);
+        expect(select.tabIndex).toBe(0);
+        selectStatus("done");
+        await waitFor(() => expect(moveCalls).toHaveLength(1));
+        expect(moveCalls[0]).toEqual({ taskId: "t1", status: "done" });
+        await waitFor(() => {
+          const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+          expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+        });
+      });
+
+      it("offers only enabled statuses and disables the current one", () => {
+        const options = Array.from(statusSelect().options);
+        expect(options.map((option) => option.value)).toEqual(["todo", "done"]);
+        expect(options[0]!.disabled).toBe(true);
+        expect(options[1]!.disabled).toBe(false);
+      });
+
+      describe("when selecting done from the status select", () => {
+        beforeEach(async () => {
+          selectStatus("done");
+          await waitFor(() => expect(moveCalls).toHaveLength(1));
+          await waitFor(() => {
+            const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+            expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+          });
+        });
+
+        it("calls move_task with the task and target status", () => {
+          expect(moveCalls[0]).toEqual({ taskId: "t1", status: "done" });
+        });
+
+        it("moves the task card into the done column", () => {
+          const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+          expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+          expect(statusSelect().value).toBe("done");
+        });
+
+        it("announces the move", () => {
+          expect(slot.getByText("Moved TFT-1 to Done")).toBeTruthy();
+        });
+      });
+
+      describe("when selecting the current status", () => {
+        beforeEach(() => {
+          selectStatus("todo");
+        });
+
+        it("does not move the task", () => {
+          expect(moveCalls).toHaveLength(0);
+        });
+      });
+
+      describe("when changing the status while a move is in flight", () => {
+        beforeEach(async () => {
+          moveGate = new Promise<void>((resolve) => {
+            releaseMove = resolve;
+          });
+          selectStatus("done");
+          selectStatus("done");
+          await waitFor(() => expect(moveCalls).toHaveLength(1));
+        });
+
+        it("does not issue a duplicate move", () => {
+          expect(moveCalls).toHaveLength(1);
+        });
+
+        it("disables the status select until the move finishes", () => {
+          expect(statusSelect().disabled).toBe(true);
+        });
+
+        it("re-enables the status select after the move finishes", async () => {
+          releaseMove!();
+          await waitFor(() => expect(statusSelect().value).toBe("done"));
+          expect(statusSelect().disabled).toBe(false);
+        });
+      });
+
+      describe("when the move RPC fails", () => {
+        beforeEach(async () => {
+          moveError = new Error("Move failed");
+          selectStatus("done");
+          await slot.findByRole("alert");
+          await waitFor(() => expect(boardCalls).toBeGreaterThan(1));
+        });
+
+        it("shows the move failure", () => {
+          expect(slot.getByRole("alert").textContent).toBe("Move failed");
+        });
+
+        it("keeps the task in its original column", () => {
+          const todoColumn = slot.getByRole("region", { name: "To do tasks" });
+          expect(within(todoColumn).getByText("TFT-1")).toBeTruthy();
+        });
+
+        it("resynchronizes the status select from the board", () => {
+          expect(statusSelect().value).toBe("todo");
+          expect(statusSelect().disabled).toBe(false);
+        });
       });
 
       describe("when dragging the task to done", () => {
@@ -2039,6 +2291,7 @@ describe("Thin Factory page", () => {
 
           expect(card.draggable).toBe(false);
           expect(slot.queryByRole("button", { name: "Rename task TFT-9" })).toBeNull();
+          expect(slot.queryByRole("combobox", { name: "Status for TFT-9" })).toBeNull();
         });
 
         it("does not offer manual runs", () => {
