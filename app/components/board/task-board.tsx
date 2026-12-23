@@ -1,6 +1,7 @@
 import { useRef, useState, type DragEvent } from "react";
 import type {
   BoardData,
+  BoardRun,
   BoardTask,
   PromptDraft,
   TaskStatus,
@@ -22,6 +23,7 @@ interface TaskBoardProps {
   onEditTask: (task: BoardTask, prompt: PromptDraft) => Promise<boolean>;
   onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
+  onRetryRun: (run: BoardRun) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
@@ -37,6 +39,7 @@ export function TaskBoard({
   onEditTask,
   onSetTaskType,
   onRunTask,
+  onRetryRun,
   onUnarchiveTask,
   onOpenThread,
 }: TaskBoardProps) {
@@ -130,6 +133,7 @@ export function TaskBoard({
                 onEditTask={onEditTask}
                 onSetTaskType={onSetTaskType}
                 onRunTask={onRunTask}
+                onRetryRun={onRetryRun}
                 onUnarchiveTask={onUnarchiveTask}
                 onOpenThread={onOpenThread}
               />
@@ -182,6 +186,7 @@ export function TaskBoard({
                           onEditTask={onEditTask}
                           onSetTaskType={onSetTaskType}
                           onRunTask={onRunTask}
+                          onRetryRun={onRetryRun}
                           onUnarchiveTask={onUnarchiveTask}
                           onOpenThread={onOpenThread}
                         />

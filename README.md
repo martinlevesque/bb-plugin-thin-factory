@@ -13,7 +13,7 @@ Thin Factory connects the official **Tasks** plugin to BB's agent workflows. Wri
 - **Multiple thread templates on status changes.** Define multiple reusable thread templates—called triggers in Settings—for each status. When a task enters that status, every template matching its task type—or configured for **Any task type**—can start a separate agent thread.
 - **Control over every run.** Use your default provider, model, reasoning level, service tier, and permission mode. Each trigger can start a Plan or Build thread in a managed worktree or the project checkout.
 - **Reusable prompt context.** Type `/` to select and insert a skill and `@` to reference an existing thread. Thin Factory carries those mentions and the task details into the worker prompt.
-- **Worker status on the board.** Run chips show running, done, and failed threads. Open a started thread beside the board, or open a failed run for its error details and thread link.
+- **Durable runs with recovery.** Run chips show pending, running, done, and failed work. Thin Factory retries interrupted launches with bounded backoff, and failed-run details include a manual **Retry** action and a thread link when one exists.
 - **A board that stays focused.** Choose which statuses appear and automatically hide Done or Canceled tasks after a number of days. Archived tasks remain in Tasks and can be restored from **Show archived**.
 
 ## Requirements
@@ -68,6 +68,10 @@ Thin Factory watches Tasks for status transitions. When a task enters an enabled
 ![Thin Factory settings with thread defaults and an In progress trigger](./screenshots/settings.jpg)
 
 Enable **Only create a thread on first entry into this status** to prevent a trigger from running again when a task leaves and later returns to that status. On Thin Factory's first run, existing tasks are seeded without starting their historical triggers. Subsequent status transitions are eligible, including transitions first observed after a restart.
+
+Before starting external work, Thin Factory saves each trigger's pending run, launch details, and an idempotency key derived from the task, trigger, and status entry. It saves a returned thread ID before attaching the thread to the Tasks record. After a restart or transient failure, the watcher recovers due runs with bounded exponential backoff and operation timeouts. When a spawn outcome is uncertain, Thin Factory looks for the original thread through its plugin metadata before starting another. Multiple triggers for one transition keep independent recovery state.
+
+Open a failed run's details and select **Retry** to retry its original launch. This works for first-entry-only triggers without another status transition. If the original run already has a thread, Retry resumes attachment and finalization instead of spawning a duplicate. Automatic retries stop after a bounded number of attempts; manual Retry starts a fresh attempt budget. Runs recorded by versions before durable launches may not contain enough detail to retry.
 
 Disabling a status hides its column and stops its triggers without deleting their configuration. Auto-archive only hides old Done or Canceled tasks from Thin Factory's active board—it does not delete or close the underlying Tasks records.
 

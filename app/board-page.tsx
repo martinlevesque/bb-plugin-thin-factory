@@ -61,6 +61,7 @@ export function ThinFactoryPage() {
         onEditTask={state.editTask}
         onSetTaskType={state.setTaskType}
         onRunTask={state.runTask}
+        onRetryRun={state.retryRun}
         onUnarchiveTask={state.unarchiveTask}
         onOpenThread={(threadId) => navigate.toThread(threadId, { split: true })}
       />

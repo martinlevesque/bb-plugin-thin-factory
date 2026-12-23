@@ -2,6 +2,7 @@ import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
 import {
   TASK_TYPES,
+  type BoardRun,
   type BoardTask,
   type PromptDraft,
   type TaskStatus,
@@ -32,6 +33,7 @@ interface TaskCardProps {
   onEditTask: (task: BoardTask, prompt: PromptDraft) => Promise<boolean>;
   onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
+  onRetryRun: (run: BoardRun) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
 }
@@ -135,6 +137,7 @@ export function TaskCard({
   onEditTask,
   onSetTaskType,
   onRunTask,
+  onRetryRun,
   onUnarchiveTask,
   onOpenThread,
 }: TaskCardProps) {
@@ -332,7 +335,13 @@ export function TaskCard({
       {!archived || task.runs.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1">
           {task.runs.map((run) => (
-            <RunChip key={run.id} run={run} taskKey={task.key} onOpenThread={onOpenThread} />
+            <RunChip
+              key={run.id}
+              run={run}
+              taskKey={task.key}
+              onOpenThread={onOpenThread}
+              onRetryRun={onRetryRun}
+            />
           ))}
           {archived ? null : (
             <button

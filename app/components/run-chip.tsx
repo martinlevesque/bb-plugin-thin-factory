@@ -5,9 +5,10 @@ import type { BoardRun } from "../../shared/model";
 import { ModalDialog } from "./modal-dialog";
 import { SECONDARY_BUTTON_SMALL } from "../styles";
 
-type RunThreadStatus = "running" | "failed" | "done";
+type RunThreadStatus = "pending" | "running" | "failed" | "done";
 
 const RUN_THREAD_STATUS_LABELS: Record<RunThreadStatus, string> = {
+  pending: "Pending",
   running: "Running",
   failed: "Failed",
   done: "Done",
@@ -23,13 +24,14 @@ const BUSY_THREAD_STATUSES = new Set([
 ]);
 
 function didRunFailToStart(run: BoardRun): boolean {
-  return run.state === "failed" || run.threadId === null;
+  return run.state === "failed" || (run.state !== "pending" && run.threadId === null);
 }
 
 function resolveRunThreadStatus(
   run: BoardRun,
   threadState: ExperimentalThreadState,
 ): RunThreadStatus {
+  if (run.state === "pending") return "pending";
   if (didRunFailToStart(run)) return "failed";
   if (threadState.status === "loading") return "running";
   if (threadState.status !== "ready") return "done";
@@ -60,7 +62,7 @@ function resolveFailureMessage(
 
 function RunStatusIcon({ status }: { status: RunThreadStatus }) {
   const label = RUN_THREAD_STATUS_LABELS[status];
-  if (status === "running") {
+  if (status === "running" || status === "pending") {
     return (
       <span
         role="img"
@@ -88,6 +90,7 @@ interface RunFailureDialogProps {
   message: string;
   onClose: () => void;
   onOpenThread: (threadId: string) => void;
+  onRetry: () => Promise<boolean>;
 }
 
 function RunFailureDialog({
@@ -96,8 +99,19 @@ function RunFailureDialog({
   message,
   onClose,
   onOpenThread,
+  onRetry,
 }: RunFailureDialogProps) {
   const threadId = run.threadId;
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      if (await onRetry()) onClose();
+    } finally {
+      setRetrying(false);
+    }
+  };
   return (
     <ModalDialog label={`Failure details for ${run.triggerName}`} onCancel={onClose}>
       <div className="space-y-3">
@@ -119,6 +133,16 @@ function RunFailureDialog({
           </div>
         </dl>
         <div className="flex items-center justify-end gap-1.5">
+          {run.state === "failed" ? (
+            <button
+              type="button"
+              className={SECONDARY_BUTTON_SMALL}
+              disabled={retrying}
+              onClick={() => void retry()}
+            >
+              {retrying ? "Retrying…" : "Retry"}
+            </button>
+          ) : null}
           {threadId === null ? null : (
             <button
               type="button"
@@ -149,14 +173,28 @@ export function RunChip({
   run,
   taskKey,
   onOpenThread,
+  onRetryRun,
 }: {
   run: BoardRun;
   taskKey: string;
   onOpenThread: (threadId: string) => void;
+  onRetryRun: (run: BoardRun) => Promise<boolean>;
 }) {
   const threadState = experimental_useThread(run.threadId ?? "");
   const [showFailure, setShowFailure] = useState(false);
   const status = resolveRunThreadStatus(run, threadState);
+
+  if (status === "pending") {
+    return (
+      <span
+        className="inline-flex max-w-full items-center gap-1.5 rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground"
+        title={run.error ?? "Waiting to start"}
+      >
+        <RunStatusIcon status={status} />
+        <span className="min-w-0 truncate">{run.triggerName}: pending</span>
+      </span>
+    );
+  }
 
   if (status === "failed") {
     const message = resolveFailureMessage(run, threadState);
@@ -180,6 +218,7 @@ export function RunChip({
             message={message}
             onClose={() => setShowFailure(false)}
             onOpenThread={onOpenThread}
+            onRetry={() => onRetryRun(run)}
           />
         ) : null}
       </>

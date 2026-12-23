@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { configSchema } from "./contract";
-import { spawnTrigger } from "./spawn";
+import { createTriggerRunner } from "./spawn";
 import {
   DEFAULT_TASK_TYPE,
   DEFAULT_THREAD_MODE,
@@ -20,12 +20,14 @@ import {
   type BoardTask,
   type MutationResult,
   type PromptDraft,
+  type PromptMention,
   type QuickAddAttachment,
   type SkillOption,
   type TaskStatus,
   type TaskSummary,
   type TaskType,
   type ThinFactoryConfig,
+  type ThreadDefaults,
   type Trigger,
   type TriggerEnvironment,
 } from "../shared/model";
@@ -36,10 +38,11 @@ import {
   taskTitleFromPrompt,
 } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
-import { openStore } from "./store";
+import { openStore, toBoardRun, type StoredRun, type TaskStore } from "./store";
 import {
   allocateTasksProjectPrefix,
   createTasksClient,
+  type TasksClient,
   type TasksProject,
   type TasksTask,
 } from "./tasks";
@@ -99,6 +102,49 @@ async function stageAttachments(
   return staged;
 }
 
+async function createQuickAddRecord(args: {
+  tasks: TasksClient;
+  project: TasksProject | null;
+  projectList: readonly TasksProject[];
+  bbProject: BbProjectSummary;
+  title: string;
+  description: string;
+  status: TaskStatus;
+}): Promise<TasksTask> {
+  const project =
+    args.project ??
+    (await args.tasks.createProject({
+      name: args.bbProject.name,
+      prefix: allocateTasksProjectPrefix(args.bbProject.name, args.projectList),
+      linkedBbProjectId: args.bbProject.id,
+    }));
+  return args.tasks.createTask({
+    projectId: project.id,
+    title: args.title,
+    description: args.description,
+    status: args.status,
+  });
+}
+
+async function uploadStagedAttachments(args: {
+  bb: BbPluginApi;
+  tasks: TasksClient;
+  task: TasksTask;
+  attachments: readonly StagedAttachment[];
+}): Promise<AttachmentFailure[]> {
+  const errors: AttachmentFailure[] = [];
+  for (const attachment of args.attachments) {
+    try {
+      await args.tasks.uploadAttachment(args.task.id, attachment);
+    } catch (cause) {
+      const message = errorMessage(cause).slice(0, 500);
+      errors.push({ name: attachment.name, error: message });
+      args.bb.log.warn(`could not attach ${attachment.name} to ${args.task.key}: ${message}`);
+    }
+  }
+  return errors;
+}
+
 export interface BoardGetArgs {
   projectId: string | null;
   preferredBbProjectId?: string | null;
@@ -119,6 +165,10 @@ export interface RunTaskArgs {
   name?: string;
   environment?: TriggerEnvironment;
   prompt: PromptDraft;
+}
+
+export interface RetryRunArgs {
+  runId: string;
 }
 
 export interface MoveTaskArgs {
@@ -150,6 +200,8 @@ export interface ThinFactoryCore {
   reconcile(): Promise<ReconcileResult>;
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
   runTask(input: RunTaskArgs): Promise<MutationResult>;
+  retryRun(input: RetryRunArgs): Promise<BoardRun>;
+  recoverRuns(): Promise<BoardRun[]>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
   editTask(input: EditTaskArgs): Promise<TaskSummary>;
   setTaskType(input: SetTaskTypeArgs): Promise<TaskSummary>;
@@ -164,6 +216,10 @@ export interface ThinFactoryCore {
 export interface CoreOptions {
   pollMs?: number;
   now?: () => number;
+  operationTimeoutMs?: number;
+  maxRunAttempts?: number;
+  retryBaseDelayMs?: number;
+  maxRetryDelayMs?: number;
 }
 
 function createMutex() {
@@ -211,6 +267,341 @@ function requireTaskType(value: unknown): TaskType {
   return value;
 }
 
+interface BbProjectSummary {
+  id: string;
+  name: string;
+}
+
+async function listActiveBbProjects(bb: BbPluginApi): Promise<BbProjectSummary[]> {
+  const projectList = await bb.sdk.projects.list();
+  return projectList
+    .map((project) => ({
+      id: project.id,
+      name: project.name,
+      kind: (project as { kind?: string }).kind,
+    }))
+    .filter((project) => project.kind !== "personal")
+    .map(({ id, name }) => ({ id, name }));
+}
+
+function groupTrackersByBbProject(
+  projectList: readonly TasksProject[],
+): Map<string, TasksProject[]> {
+  const grouped = new Map<string, TasksProject[]>();
+  for (const project of projectList) {
+    if (project.linkedBbProjectId === null) continue;
+    const existing = grouped.get(project.linkedBbProjectId);
+    if (existing === undefined) grouped.set(project.linkedBbProjectId, [project]);
+    else existing.push(project);
+  }
+  return grouped;
+}
+
+function trackerDisplayName(project: TasksProject): string {
+  return `${project.name} (${project.prefix})`;
+}
+
+function duplicateTrackerMessage(trackers: readonly TasksProject[]): string {
+  return multipleLinkedTasksProjectsMessage(trackers.map(trackerDisplayName));
+}
+
+function linkedBbProjectForTask(
+  task: TasksTask,
+  projectList: readonly TasksProject[],
+  trackersByBbProject: ReadonlyMap<string, TasksProject[]>,
+): string | null {
+  const project = projectList.find((entry) => entry.id === task.projectId);
+  const linkedBbProjectId = project?.linkedBbProjectId ?? null;
+  if (
+    linkedBbProjectId === null ||
+    (trackersByBbProject.get(linkedBbProjectId)?.length ?? 0) !== 1
+  ) {
+    return null;
+  }
+  return linkedBbProjectId;
+}
+
+async function requireRunProject(
+  bb: BbPluginApi,
+  tasks: TasksClient,
+  task: TasksTask,
+): Promise<BbProjectSummary> {
+  const [bbProjectList, projectList] = await Promise.all([
+    listActiveBbProjects(bb),
+    tasks.listProjects(),
+  ]);
+  const project = projectList.find((entry) => entry.id === task.projectId);
+  const linkedBbProjectId = project?.linkedBbProjectId ?? null;
+  if (linkedBbProjectId === null) {
+    throw new Error("The task's Tasks project is not linked to a BB project.");
+  }
+  const bbProject = bbProjectList.find((entry) => entry.id === linkedBbProjectId);
+  if (bbProject === undefined) throw new Error(`Project not found: ${linkedBbProjectId}`);
+  const linkedTrackers = groupTrackersByBbProject(projectList).get(bbProject.id) ?? [];
+  if (linkedTrackers.length > 1) throw new Error(duplicateTrackerMessage(linkedTrackers));
+  return bbProject;
+}
+
+function automaticTransitionTriggers(args: {
+  config: ThinFactoryConfig;
+  status: TaskStatus;
+  taskType: TaskType;
+  archived: boolean;
+  firstEntry: boolean;
+}): Trigger[] {
+  const { config, status, taskType, archived, firstEntry } = args;
+  if (
+    archived ||
+    !config.enabledStatuses.includes(status) ||
+    !isDefaultsReady(config.defaults)
+  ) {
+    return [];
+  }
+  return triggersForTaskType(config.triggers[status], taskType).filter(
+    (trigger) => !trigger.firstEntryOnly || firstEntry,
+  );
+}
+
+function queueTriggerRuns(args: {
+  store: TaskStore;
+  bbProjectId: string;
+  task: TasksTask;
+  taskMentions: readonly PromptMention[];
+  triggers: readonly Trigger[];
+  defaults: ThreadDefaults;
+  statusEntryId: string;
+  now: number;
+}): StoredRun[] {
+  return args.triggers.map((trigger) =>
+    args.store.createPendingRun({
+      bbProjectId: args.bbProjectId,
+      task: args.task,
+      taskMentions: args.taskMentions,
+      trigger,
+      defaults: args.defaults,
+      statusEntryId: args.statusEntryId,
+      now: args.now,
+    }),
+  );
+}
+
+interface TaskStateInput {
+  id: string;
+  projectId: string;
+  status: TaskStatus;
+}
+
+function seedInitialTaskStates(args: {
+  store: TaskStore;
+  stateRows: readonly TaskStateInput[];
+  taskList: readonly TasksTask[];
+  signature: string;
+  timestamp: number;
+}): void {
+  args.store.inTransaction(() => {
+    args.store.replaceTaskStates(args.stateRows, args.timestamp);
+    for (const task of args.taskList) {
+      args.store.recordStatusEntry(task.id, task.status, args.timestamp);
+    }
+    args.store.markSeeded();
+    args.store.setSignature(args.signature);
+  });
+}
+
+function queueReconcileRuns(args: {
+  store: TaskStore;
+  transitions: readonly TasksTask[];
+  stateRows: readonly TaskStateInput[];
+  config: ThinFactoryConfig;
+  projectList: readonly TasksProject[];
+  trackersByBbProject: ReadonlyMap<string, TasksProject[]>;
+  archivedTaskIds: ReadonlySet<string>;
+  taskTypes: ReadonlyMap<string, TaskType>;
+  timestamp: number;
+}): StoredRun[] {
+  return args.store.inTransaction(() => {
+    const statusEntryIds = args.store.replaceTaskStates(args.stateRows, args.timestamp);
+    const pendingRuns: StoredRun[] = [];
+    for (const task of args.transitions) {
+      const firstEntry = args.store.recordStatusEntry(task.id, task.status, args.timestamp);
+      const taskType = args.taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
+      const triggers = automaticTransitionTriggers({
+        config: args.config,
+        status: task.status,
+        taskType,
+        archived: args.archivedTaskIds.has(task.id),
+        firstEntry,
+      });
+      if (triggers.length === 0) continue;
+      const linkedBbProjectId = linkedBbProjectForTask(
+        task,
+        args.projectList,
+        args.trackersByBbProject,
+      );
+      if (linkedBbProjectId === null) continue;
+      const statusEntryId = statusEntryIds.get(task.id);
+      if (statusEntryId === undefined) throw new Error(`Missing status entry for ${task.key}.`);
+      pendingRuns.push(
+        ...queueTriggerRuns({
+          store: args.store,
+          bbProjectId: linkedBbProjectId,
+          task,
+          taskMentions: args.store.getTaskPromptMentions(task.id),
+          triggers,
+          defaults: args.config.defaults,
+          statusEntryId,
+          now: args.timestamp,
+        }),
+      );
+    }
+    return pendingRuns;
+  });
+}
+
+function archiveExpiredTasks(args: {
+  store: TaskStore;
+  config: ThinFactoryConfig;
+  taskList: readonly TasksTask[];
+  currentStates: ReadonlyMap<string, { statusSince: number }>;
+  archivedTaskIds: Set<string>;
+  timestamp: number;
+  lastCheck: number | null;
+}): { changed: boolean; checkedAt: number | null } {
+  const { config, timestamp, lastCheck } = args;
+  if (config.autoArchiveDays <= 0) return { changed: false, checkedAt: lastCheck };
+  if (lastCheck !== null && timestamp - lastCheck < ARCHIVE_CHECK_INTERVAL_MS) {
+    return { changed: false, checkedAt: lastCheck };
+  }
+  let changed = false;
+  const archiveAfterMs = config.autoArchiveDays * DAY_MS;
+  for (const task of args.taskList) {
+    if (
+      args.archivedTaskIds.has(task.id) ||
+      (task.status !== "done" && task.status !== "canceled")
+    ) {
+      continue;
+    }
+    const statusSince = args.currentStates.get(task.id)?.statusSince ?? timestamp;
+    if (timestamp - statusSince < archiveAfterMs) continue;
+    if (args.store.archiveTask(task.id, timestamp)) {
+      args.archivedTaskIds.add(task.id);
+      changed = true;
+    }
+  }
+  return { changed, checkedAt: timestamp };
+}
+
+function createManualTrigger(input: RunTaskArgs, taskType: TaskType): Trigger {
+  return {
+    id: createTriggerId(),
+    name: input.name?.trim() ?? "",
+    taskType,
+    environment: input.environment ?? DEFAULT_TRIGGER_ENVIRONMENT,
+    mode: DEFAULT_THREAD_MODE,
+    prompt: {
+      text: input.prompt.text,
+      mentions: reconcilePromptMentions(input.prompt.text, input.prompt.mentions),
+    },
+    firstEntryOnly: false,
+  };
+}
+
+function prepareQuickAdd(
+  input: QuickAddArgs,
+  prompt: PromptDraft,
+  config: ThinFactoryConfig,
+): { taskType: TaskType; selected: Trigger[]; title: string } {
+  if (!config.enabledStatuses.includes(input.status)) {
+    throw new Error("That status is not enabled in Thin Factory settings.");
+  }
+  const taskType = requireTaskType(input.taskType ?? DEFAULT_TASK_TYPE);
+  const triggers = triggersForTaskType(config.triggers[input.status], taskType);
+  const requestedIds = new Set(input.triggerIds);
+  for (const triggerId of requestedIds) {
+    if (!triggers.some((trigger) => trigger.id === triggerId)) {
+      throw new Error("One of the selected triggers is no longer configured. Refresh and try again.");
+    }
+  }
+  const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
+  const title = taskTitleFromPrompt(prompt.text);
+  if (title === null) throw new Error("Write a task prompt first.");
+  if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
+    throw new Error("Choose a default provider and model in Settings before starting threads.");
+  }
+  return { taskType, selected, title };
+}
+
+function persistQuickAddRunState(args: {
+  store: TaskStore;
+  task: TasksTask;
+  taskType: TaskType;
+  prompt: PromptDraft;
+  selected: readonly Trigger[];
+  config: ThinFactoryConfig;
+  bbProjectId: string;
+  timestamp: number;
+}): StoredRun[] {
+  return args.store.inTransaction(() => {
+    const statusEntryId = args.store.upsertTaskState(args.task, args.timestamp);
+    args.store.recordStatusEntry(args.task.id, args.task.status, args.timestamp);
+    args.store.setTaskType(args.task.id, args.taskType);
+    args.store.setTaskPromptMentions(args.task.id, args.prompt.mentions);
+    return queueTriggerRuns({
+      store: args.store,
+      bbProjectId: args.bbProjectId,
+      task: args.task,
+      taskMentions: args.prompt.mentions,
+      triggers: args.selected,
+      defaults: args.config.defaults,
+      statusEntryId,
+      now: args.timestamp,
+    });
+  });
+}
+
+async function resolveMoveRunProject(
+  tasks: TasksClient,
+  task: TasksTask,
+  potentialTriggers: readonly Trigger[],
+): Promise<string | null> {
+  if (potentialTriggers.length === 0) return null;
+  const projectList = await tasks.listProjects();
+  return linkedBbProjectForTask(task, projectList, groupTrackersByBbProject(projectList));
+}
+
+function queueMovedTaskRuns(args: {
+  store: TaskStore;
+  task: TasksTask;
+  config: ThinFactoryConfig;
+  taskType: TaskType;
+  archived: boolean;
+  linkedBbProjectId: string | null;
+  timestamp: number;
+}): StoredRun[] {
+  return args.store.inTransaction(() => {
+    const statusEntryId = args.store.upsertTaskState(args.task, args.timestamp);
+    const firstEntry = args.store.recordStatusEntry(args.task.id, args.task.status, args.timestamp);
+    const triggers = automaticTransitionTriggers({
+      config: args.config,
+      status: args.task.status,
+      taskType: args.taskType,
+      archived: args.archived,
+      firstEntry,
+    });
+    if (args.linkedBbProjectId === null || triggers.length === 0) return [];
+    return queueTriggerRuns({
+      store: args.store,
+      bbProjectId: args.linkedBbProjectId,
+      task: args.task,
+      taskMentions: args.store.getTaskPromptMentions(args.task.id),
+      triggers,
+      defaults: args.config.defaults,
+      statusEntryId,
+      now: args.timestamp,
+    });
+  });
+}
+
 function tasksSignature(tasks: readonly TasksTask[]): string {
   const snapshot = [...tasks]
     .sort((left, right) => left.id.localeCompare(right.id))
@@ -247,8 +638,26 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const now = options.now ?? (() => Date.now());
   const store = openStore(bb);
   const tasks = createTasksClient(bb);
+  const runner = createTriggerRunner({
+    bb,
+    tasks,
+    store,
+    now,
+    operationTimeoutMs: options.operationTimeoutMs,
+    maxAttempts: options.maxRunAttempts,
+    retryBaseDelayMs: options.retryBaseDelayMs,
+    maxRetryDelayMs: options.maxRetryDelayMs,
+  });
   const runExclusive = createMutex();
   let lastAutoArchiveCheck: number | null = null;
+
+  async function executeRuns(pendingRuns: readonly StoredRun[]): Promise<BoardRun[]> {
+    const runs: BoardRun[] = [];
+    for (const pending of pendingRuns) {
+      runs.push(toBoardRun(await runner.execute(pending)));
+    }
+    return runs;
+  }
 
   async function readConfig(): Promise<ThinFactoryConfig> {
     const stored = await bb.storage.kv.get<unknown>("config");
@@ -269,39 +678,6 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   async function rememberUsedProject(projectId: string): Promise<void> {
     await bb.storage.kv.set("last-used-bb-project-id", projectId);
-  }
-
-  async function listActiveBbProjects(): Promise<Array<{ id: string; name: string }>> {
-    const projectList = await bb.sdk.projects.list();
-    return projectList
-      .map((project) => ({
-        id: project.id,
-        name: project.name,
-        kind: (project as { kind?: string }).kind,
-      }))
-      .filter((project) => project.kind !== "personal")
-      .map(({ id, name }) => ({ id, name }));
-  }
-
-  function groupTrackersByBbProject(
-    projectList: readonly TasksProject[],
-  ): Map<string, TasksProject[]> {
-    const grouped = new Map<string, TasksProject[]>();
-    for (const project of projectList) {
-      if (project.linkedBbProjectId === null) continue;
-      const existing = grouped.get(project.linkedBbProjectId);
-      if (existing === undefined) grouped.set(project.linkedBbProjectId, [project]);
-      else existing.push(project);
-    }
-    return grouped;
-  }
-
-  function trackerDisplayName(project: TasksProject): string {
-    return `${project.name} (${project.prefix})`;
-  }
-
-  function duplicateTrackerMessage(trackers: readonly TasksProject[]): string {
-    return multipleLinkedTasksProjectsMessage(trackers.map(trackerDisplayName));
   }
 
   async function getConfig(): Promise<ThinFactoryConfig> {
@@ -335,12 +711,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       }));
 
       if (!seeded) {
-        store.replaceTaskStates(stateRows, timestamp);
-        for (const task of taskList) {
-          store.recordStatusEntry(task.id, task.status, timestamp);
-        }
-        store.markSeeded();
-        store.setSignature(signature);
+        seedInitialTaskStates({ store, stateRows, taskList, signature, timestamp });
         bb.realtime.publish("board-changed", { reason: "tasks" });
         return { seeded: true, transitions: 0, runs: [] };
       }
@@ -349,74 +720,33 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         const previous = previousStates.get(task.id);
         return previous === undefined || previous.status !== task.status;
       });
-      store.replaceTaskStates(stateRows, timestamp);
+      const pendingRuns = queueReconcileRuns({
+        store,
+        transitions,
+        stateRows,
+        config,
+        projectList,
+        trackersByBbProject,
+        archivedTaskIds,
+        taskTypes: store.loadTaskTypes(),
+        timestamp,
+      });
       const currentStates = store.loadTaskStates();
+      const runs = await executeRuns(pendingRuns);
 
-      const runs: BoardRun[] = [];
-      const projectById = new Map(projectList.map((project) => [project.id, project]));
-      const enabled = new Set(config.enabledStatuses);
-      const defaultsReady = isDefaultsReady(config.defaults);
-      const taskTypes = store.loadTaskTypes();
-
-      for (const task of transitions) {
-        const firstEntry = store.recordStatusEntry(task.id, task.status, timestamp);
-        if (archivedTaskIds.has(task.id)) continue;
-        if (!enabled.has(task.status)) continue;
-        const taskType = taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
-        const triggers = triggersForTaskType(config.triggers[task.status], taskType);
-        if (triggers.length === 0 || !defaultsReady) continue;
-        const project = projectById.get(task.projectId);
-        const linkedBbProjectId = project?.linkedBbProjectId ?? null;
-        if (
-          linkedBbProjectId === null ||
-          (trackersByBbProject.get(linkedBbProjectId)?.length ?? 0) !== 1
-        ) {
-          continue;
-        }
-        for (const trigger of triggers) {
-          if (trigger.firstEntryOnly && !firstEntry) continue;
-          runs.push(
-            await spawnTrigger({
-              bb,
-              tasks,
-              store,
-              config,
-              bbProjectId: linkedBbProjectId,
-              task,
-              taskMentions: store.getTaskPromptMentions(task.id),
-              trigger,
-              now,
-            }),
-          );
-        }
-      }
-
-      let archivesChanged = false;
-      if (
-        config.autoArchiveDays > 0 &&
-        (lastAutoArchiveCheck === null ||
-          timestamp - lastAutoArchiveCheck >= ARCHIVE_CHECK_INTERVAL_MS)
-      ) {
-        const archiveAfterMs = config.autoArchiveDays * DAY_MS;
-        for (const task of taskList) {
-          if (
-            archivedTaskIds.has(task.id) ||
-            (task.status !== "done" && task.status !== "canceled")
-          ) {
-            continue;
-          }
-          const statusSince = currentStates.get(task.id)?.statusSince ?? timestamp;
-          if (timestamp - statusSince < archiveAfterMs) continue;
-          if (store.archiveTask(task.id, timestamp)) {
-            archivedTaskIds.add(task.id);
-            archivesChanged = true;
-          }
-        }
-        lastAutoArchiveCheck = timestamp;
-      }
+      const archiveResult = archiveExpiredTasks({
+        store,
+        config,
+        taskList,
+        currentStates,
+        archivedTaskIds,
+        timestamp,
+        lastCheck: lastAutoArchiveCheck,
+      });
+      lastAutoArchiveCheck = archiveResult.checkedAt;
 
       store.setSignature(signature);
-      if (signature !== previousSignature || transitions.length > 0 || archivesChanged) {
+      if (signature !== previousSignature || transitions.length > 0 || archiveResult.changed) {
         bb.realtime.publish("board-changed", { reason: "tasks" });
       }
       return { seeded: false, transitions: transitions.length, runs };
@@ -425,7 +755,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const quickAdd = (input: QuickAddArgs) =>
     runExclusive(async (): Promise<MutationResult> => {
       const prompt = normalizeQuickAddPrompt(input.prompt);
-      const bbProjectList = await listActiveBbProjects();
+      const bbProjectList = await listActiveBbProjects(bb);
       const bbProject = bbProjectList.find((entry) => entry.id === input.projectId);
       if (bbProject === undefined) {
         throw new Error(`Project not found: ${input.projectId}`);
@@ -435,85 +765,41 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (linkedTrackers.length > 1) {
         throw new Error(duplicateTrackerMessage(linkedTrackers));
       }
-      let project = linkedTrackers[0] ?? null;
+      const project = linkedTrackers[0] ?? null;
       const config = await readConfig();
-      if (!config.enabledStatuses.includes(input.status)) {
-        throw new Error("That status is not enabled in Thin Factory settings.");
-      }
-      const taskType = requireTaskType(input.taskType ?? DEFAULT_TASK_TYPE);
-      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
-      const requestedIds = new Set(input.triggerIds);
-      for (const triggerId of requestedIds) {
-        if (!triggers.some((trigger) => trigger.id === triggerId)) {
-          throw new Error(
-            "One of the selected triggers is no longer configured. Refresh and try again.",
-          );
-        }
-      }
-      const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
-      const title = taskTitleFromPrompt(prompt.text);
-      if (title === null) throw new Error("Write a task prompt first.");
-      if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
-        throw new Error(
-          "Choose a default provider and model in Settings before starting threads.",
-        );
-      }
+      const { taskType, selected, title } = prepareQuickAdd(input, prompt, config);
       const stagedAttachments = await stageAttachments(
         bb,
         bbProject.id,
         input.attachments ?? [],
       );
-      if (project === null) {
-        project = await tasks.createProject({
-          name: bbProject.name,
-          prefix: allocateTasksProjectPrefix(bbProject.name, projectList),
-          linkedBbProjectId: bbProject.id,
-        });
-      }
-
-      const task = await tasks.createTask({
-        projectId: project.id,
+      const task = await createQuickAddRecord({
+        tasks,
+        project,
+        projectList,
+        bbProject,
         title,
         description: prompt.text.trim(),
         status: input.status,
       });
       await rememberUsedProject(bbProject.id);
-      store.upsertTaskState(task, now());
-      store.recordStatusEntry(task.id, task.status, now());
-      store.setTaskType(task.id, taskType);
-      store.setTaskPromptMentions(task.id, prompt.mentions);
-
-      const attachmentErrors: AttachmentFailure[] = [];
-      for (const attachment of stagedAttachments) {
-        try {
-          await tasks.uploadAttachment(task.id, attachment);
-        } catch (cause) {
-          const message = errorMessage(cause).slice(0, 500);
-          attachmentErrors.push({ name: attachment.name, error: message });
-          bb.log.warn(
-            `could not attach ${attachment.name} to ${task.key}: ${message}`,
-          );
-        }
-      }
-
-      const runs: BoardRun[] = [];
-      if (selected.length > 0) {
-        for (const trigger of selected) {
-          runs.push(
-            await spawnTrigger({
-              bb,
-              tasks,
-              store,
-              config,
-              bbProjectId: bbProject.id,
-              task,
-              taskMentions: prompt.mentions,
-              trigger,
-              now,
-            }),
-          );
-        }
-      }
+      const pendingRuns = persistQuickAddRunState({
+        store,
+        task,
+        taskType,
+        prompt,
+        selected,
+        config,
+        bbProjectId: bbProject.id,
+        timestamp: now(),
+      });
+      const attachmentErrors = await uploadStagedAttachments({
+        bb,
+        tasks,
+        task,
+        attachments: stagedAttachments,
+      });
+      const runs = await executeRuns(pendingRuns);
       bb.realtime.publish("board-changed", { projectId: bbProject.id });
       return {
         task: summarizeTask(task, taskType),
@@ -537,50 +823,50 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
           "Choose a default provider and model in Settings before starting threads.",
         );
       }
-      const [bbProjectList, projectList] = await Promise.all([
-        listActiveBbProjects(),
-        tasks.listProjects(),
-      ]);
-      const project = projectList.find((entry) => entry.id === current.projectId);
-      const linkedBbProjectId = project?.linkedBbProjectId ?? null;
-      if (linkedBbProjectId === null) {
-        throw new Error("The task's Tasks project is not linked to a BB project.");
-      }
-      const bbProject = bbProjectList.find((entry) => entry.id === linkedBbProjectId);
-      if (bbProject === undefined) {
-        throw new Error(`Project not found: ${linkedBbProjectId}`);
-      }
-      const linkedTrackers = groupTrackersByBbProject(projectList).get(bbProject.id) ?? [];
-      if (linkedTrackers.length > 1) {
-        throw new Error(duplicateTrackerMessage(linkedTrackers));
-      }
-
+      const bbProject = await requireRunProject(bb, tasks, current);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
-      const trigger: Trigger = {
-        id: createTriggerId(),
-        name: input.name?.trim() ?? "",
-        taskType,
-        environment: input.environment ?? DEFAULT_TRIGGER_ENVIRONMENT,
-        mode: DEFAULT_THREAD_MODE,
-        prompt: {
-          text: input.prompt.text,
-          mentions: reconcilePromptMentions(input.prompt.text, input.prompt.mentions),
-        },
-        firstEntryOnly: false,
-      };
-      const run = await spawnTrigger({
-        bb,
-        tasks,
-        store,
-        config,
+      const trigger = createManualTrigger(input, taskType);
+      const pending = store.createPendingRun({
         bbProjectId: bbProject.id,
         task: current,
         taskMentions: store.getTaskPromptMentions(current.id),
         trigger,
-        now,
+        defaults: config.defaults,
+        now: now(),
       });
+      const [run] = await executeRuns([pending]);
+      if (run === undefined) throw new Error("The manual run could not be started.");
       bb.realtime.publish("board-changed", { projectId: bbProject.id });
       return { task: summarizeTask(current, taskType), runs: [run] };
+    });
+
+  const retryRun = (input: RetryRunArgs) =>
+    runExclusive(async (): Promise<BoardRun> => {
+      const stored = store.getRun(input.runId);
+      if (stored === null) throw new Error(`Run not found: ${input.runId}`);
+      if (stored.state === "done") return toBoardRun(stored);
+      if (store.listArchivedTaskIds().has(stored.taskId)) {
+        throw new Error("Unarchive the task before retrying a run.");
+      }
+      if (stored.launch === null) {
+        throw new Error(
+          "This run cannot be retried because its launch details were not saved. Start a new run instead.",
+        );
+      }
+      const pending = stored.state === "failed" ? store.resetRunForRetry(stored.id, now()) : stored;
+      const run = toBoardRun(await runner.execute(pending));
+      bb.realtime.publish("board-changed", { projectId: stored.launch.bbProjectId });
+      return run;
+    });
+
+  const recoverRuns = () =>
+    runExclusive(async (): Promise<BoardRun[]> => {
+      const pending = store
+        .listRecoverableRuns(now())
+        .filter((run) => run.launch !== null);
+      const runs = await executeRuns(pending);
+      if (runs.length > 0) bb.realtime.publish("board-changed", { reason: "run-recovery" });
+      return runs;
     });
 
   const moveTask = (input: MoveTaskArgs) =>
@@ -590,54 +876,43 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (current === null) throw new Error(`Task not found: ${input.taskId}`);
       const archived = store.listArchivedTaskIds().has(current.id);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
-      if (current.status === input.status) {
+      const previousState = store.loadTaskStates().get(current.id);
+      const recoverCurrentTransition =
+        current.status === input.status &&
+        store.isSeeded() &&
+        previousState?.status !== current.status;
+      if (current.status === input.status && !recoverCurrentTransition) {
         store.upsertTaskState(current, now());
         return { task: summarizeTask(current, taskType), runs: [] };
       }
 
-      const updated = await tasks.updateTask({
-        taskId: input.taskId,
-        status: input.status,
-        authorName: "Thin Factory",
-      });
+      const updated =
+        current.status === input.status
+          ? current
+          : await tasks.updateTask({
+              taskId: input.taskId,
+              status: input.status,
+              authorName: "Thin Factory",
+            });
       const entryTimestamp = now();
-      store.upsertTaskState(updated, entryTimestamp);
-      const firstEntry = store.recordStatusEntry(updated.id, updated.status, entryTimestamp);
-
-      const runs: BoardRun[] = [];
-      const triggers = triggersForTaskType(config.triggers[input.status], taskType);
-      if (
-        !archived &&
-        config.enabledStatuses.includes(input.status) &&
-        triggers.length > 0 &&
-        isDefaultsReady(config.defaults)
-      ) {
-        const projectList = await tasks.listProjects();
-        const trackersByBbProject = groupTrackersByBbProject(projectList);
-        const project = projectList.find((entry) => entry.id === updated.projectId);
-        const linkedBbProjectId = project?.linkedBbProjectId ?? null;
-        if (
-          linkedBbProjectId !== null &&
-          (trackersByBbProject.get(linkedBbProjectId)?.length ?? 0) === 1
-        ) {
-          for (const trigger of triggers) {
-            if (trigger.firstEntryOnly && !firstEntry) continue;
-            runs.push(
-              await spawnTrigger({
-                bb,
-                tasks,
-                store,
-                config,
-                bbProjectId: linkedBbProjectId,
-                task: updated,
-                taskMentions: store.getTaskPromptMentions(updated.id),
-                trigger,
-                now,
-              }),
-            );
-          }
-        }
-      }
+      const potentialTriggers = automaticTransitionTriggers({
+        config,
+        status: input.status,
+        taskType,
+        archived,
+        firstEntry: true,
+      });
+      const linkedBbProjectId = await resolveMoveRunProject(tasks, updated, potentialTriggers);
+      const pendingRuns = queueMovedTaskRuns({
+        store,
+        task: updated,
+        config,
+        taskType,
+        archived,
+        linkedBbProjectId,
+        timestamp: entryTimestamp,
+      });
+      const runs = await executeRuns(pendingRuns);
       bb.realtime.publish("board-changed", { projectId: updated.projectId });
       return { task: summarizeTask(updated, taskType), runs };
     });
@@ -718,7 +993,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const getBoard = (input: BoardGetArgs) =>
     runExclusive(async (): Promise<BoardData> => {
       const [bbProjectList, projectList] = await Promise.all([
-        listActiveBbProjects(),
+        listActiveBbProjects(bb),
         tasks.listProjects(),
       ]);
       const trackersByBbProject = groupTrackersByBbProject(projectList);
@@ -852,6 +1127,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   async function startWatcher(signal: AbortSignal): Promise<void> {
     let lastWarning: string | null = null;
+    let lastRecoveryWarning: string | null = null;
     while (!signal.aborted) {
       try {
         await reconcile();
@@ -864,6 +1140,17 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         }
       }
       if (signal.aborted) break;
+      try {
+        await recoverRuns();
+        lastRecoveryWarning = null;
+      } catch (cause) {
+        const message = errorMessage(cause);
+        if (message !== lastRecoveryWarning) {
+          bb.log.warn(`run recovery failed: ${message}`);
+          lastRecoveryWarning = message;
+        }
+      }
+      if (signal.aborted) break;
       await abortableSleep(pollMs, signal);
     }
   }
@@ -872,6 +1159,8 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     reconcile,
     quickAdd,
     runTask,
+    retryRun,
+    recoverRuns,
     moveTask,
     editTask,
     setTaskType,

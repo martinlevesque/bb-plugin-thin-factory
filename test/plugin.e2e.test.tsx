@@ -63,6 +63,7 @@ describe("thin-factory plugin", () => {
           "board_get",
           "quick_add",
           "run_task",
+          "retry_run",
           "move_task",
           "edit_task",
           "set_task_type",

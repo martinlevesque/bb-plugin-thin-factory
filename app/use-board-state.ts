@@ -39,10 +39,12 @@ export interface RunTaskInput {
 }
 
 function runNotice(action: string, runs: BoardRun[]): string {
-  const started = runs.filter((run) => run.state === "started").length;
-  const failed = runs.length - started;
+  const started = runs.filter((run) => run.state === "started" || run.state === "done").length;
+  const pending = runs.filter((run) => run.state === "pending").length;
+  const failed = runs.filter((run) => run.state === "failed").length;
   const parts = [action];
   if (started > 0) parts.push(`started ${started} thread${started === 1 ? "" : "s"}`);
+  if (pending > 0) parts.push(`${pending} pending`);
   if (failed > 0) parts.push(`${failed} failed`);
   return parts.join(" · ");
 }
@@ -254,6 +256,24 @@ export function useBoardState(contextProjectId: string | null) {
     [defaultsReady, refreshBoard, rpc],
   );
 
+  const retryRun = useCallback(
+    async (run: BoardRun): Promise<boolean> => {
+      setActionError(null);
+      setNotice(null);
+      try {
+        const result = await rpc.call("retry_run", { runId: run.id });
+        setNotice(runNotice(`Retried run for ${run.taskKey}`, [result.run]));
+        await refreshBoard(selectedProjectRef.current);
+        return true;
+      } catch (cause) {
+        setActionError(errorMessage(cause));
+        await refreshBoard(selectedProjectRef.current);
+        return false;
+      }
+    },
+    [refreshBoard, rpc],
+  );
+
   const moveTask = useCallback(
     async (task: BoardTask, status: TaskStatus) => {
       setActionError(null);
@@ -351,6 +371,7 @@ export function useBoardState(contextProjectId: string | null) {
     toggleArchived,
     createTask,
     runTask,
+    retryRun,
     moveTask,
     editTask,
     setTaskType,
