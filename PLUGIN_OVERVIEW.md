@@ -11,9 +11,9 @@ Thin Factory gives BB projects a Kanban board where status changes start agent t
 
 ## How it works
 
-Add triggers to any enabled status in Settings. When a task enters that status, each matching trigger starts a thread with its prompt plus the task key, title, description, and instructions for reporting progress through `bb tasks`. A first-entry option prevents repeat runs when a task returns to a status.
+Add triggers to any enabled status in Settings. When a task enters that status, each matching trigger starts a thread with its prompt plus the task key, title, description, and instructions for reporting progress through `bb tasks`. A first-entry option prevents repeat runs when a task returns to a status. Pending runs are persisted before external work and recovered with bounded retries after failures or restarts.
 
-Run chips show worker state, open started threads beside the board, and show failed run details with a thread link. Auto-archive hides old Done or Canceled tasks from Thin Factory only; restore them from the archived view.
+Run chips show pending and worker state, open started threads beside the board, and show failed run details with a thread link and manual Retry. Retrying a first-entry-only run reuses its original status entry; an already-started run resumes without spawning a duplicate. Auto-archive hides old Done or Canceled tasks from Thin Factory only; restore them from the archived view.
 
 ## Requirements
 

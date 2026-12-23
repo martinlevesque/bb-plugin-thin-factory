@@ -6,6 +6,7 @@ import {
   DEFAULT_THREAD_MODE,
   DEFAULT_TRIGGER_ENVIRONMENT,
   PERMISSION_MODES,
+  RUN_STATES,
   TASK_STATUSES,
   TASK_TYPES,
   THREAD_MODES,
@@ -116,7 +117,7 @@ const promptDraftSchema = z
     }
   });
 
-const triggerSchema = z
+export const triggerSchema = z
   .object({
     id: z.string().min(1).max(200),
     name: z.string().max(120),
@@ -139,7 +140,7 @@ const triggersSchema = z
   })
   .strict();
 
-const threadDefaultsSchema = z
+export const threadDefaultsSchema = z
   .object({
     providerId: z.string(),
     model: z.string(),
@@ -214,7 +215,7 @@ const boardRunSchema = z.object({
   triggerId: z.string(),
   triggerName: z.string(),
   threadId: z.string().nullable(),
-  state: z.enum(["started", "failed"]),
+  state: z.enum(RUN_STATES),
   error: z.string().nullable(),
   createdAt: z.number(),
 });
@@ -312,6 +313,10 @@ export const rpcContract = defineRpcContract({
       task: taskSummarySchema,
       runs: z.array(boardRunSchema),
     }),
+  },
+  retry_run: {
+    input: z.object({ runId: z.string() }).strict(),
+    output: z.object({ run: boardRunSchema }),
   },
   move_task: {
     input: z

@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  type FakePluginHost,
+} from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
 import { configSchema, rpcContract } from "../../server/contract";
+import { openStore, type StoredRun } from "../../server/store";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_LIMIT_LABEL,
@@ -60,6 +65,7 @@ afterEach(async () => {
 
 interface Control {
   failSpawn: ((args: unknown) => Error | null) | null;
+  spawnHandler: ((args: unknown, callNumber: number) => Promise<{ id: string }>) | null;
   failAttach: boolean;
   failListProjects: unknown;
   failListAll: unknown;
@@ -90,6 +96,10 @@ interface SetupOptions {
   planProviders?: string[];
   planSessionProviders?: string[];
   now?: () => number;
+  operationTimeoutMs?: number;
+  maxRunAttempts?: number;
+  retryBaseDelayMs?: number;
+  maxRetryDelayMs?: number;
 }
 
 interface TasksTestState {
@@ -336,11 +346,16 @@ function createTestSdk(args: {
       },
     },
     threads: {
+      list: async () => [],
+      experimental_listPluginMetadata: async () => ({ threads: [] }),
       spawn: async (spawnArgs: unknown) => {
         args.spawnCalls.push(spawnArgs as Record<string, unknown>);
         args.events.push("spawn");
         const failure = args.control.failSpawn?.(spawnArgs);
         if (failure) throw failure;
+        if (args.control.spawnHandler !== null) {
+          return args.control.spawnHandler(spawnArgs, args.spawnCalls.length);
+        }
         return { id: `thr_${args.spawnCalls.length}` };
       },
     },
@@ -355,6 +370,7 @@ async function setup(options: SetupOptions = {}) {
   const events: string[] = [];
   const control: Control = {
     failSpawn: null,
+    spawnHandler: null,
     failAttach: false,
     failListProjects: null,
     failListAll: null,
@@ -395,7 +411,13 @@ async function setup(options: SetupOptions = {}) {
   const host = createFakePluginHost({ pluginId: "thin-factory", sdk });
   vi.stubGlobal("fetch", makeUploadFetch(uploadCalls, events, control));
   hosts.push(host);
-  const core = createCore(host.bb, { now: options.now });
+  const core = createCore(host.bb, {
+    now: options.now,
+    operationTimeoutMs: options.operationTimeoutMs,
+    maxRunAttempts: options.maxRunAttempts,
+    retryBaseDelayMs: options.retryBaseDelayMs,
+    maxRetryDelayMs: options.maxRetryDelayMs,
+  });
   if (options.config !== undefined) await core.saveConfig(options.config);
 
   return {
@@ -568,8 +590,8 @@ describe("reconcile", () => {
         expect(third.seeded).toBe(false);
         expect(third.transitions).toBe(1);
         expect(third.runs.map((run) => [run.state, run.threadId, run.triggerId])).toEqual([
-          ["started", "thr_1", "s1"],
-          ["started", "thr_2", "s2"],
+          ["done", "thr_1", "s1"],
+          ["done", "thr_2", "s2"],
         ]);
         expect(ctx.spawnCalls).toHaveLength(2);
       });
@@ -732,7 +754,7 @@ describe("reconcile", () => {
     });
 
     it("starts the thread with the plan session option", () => {
-      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      expect(third.runs).toMatchObject([{ state: "done", threadId: "thr_1" }]);
       expect(ctx.spawnCalls[0]).toMatchObject({
         sessionOptions: { mode: "plan" },
       });
@@ -778,7 +800,7 @@ describe("reconcile", () => {
     });
 
     it("still launches opencode in plan mode", () => {
-      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      expect(third.runs).toMatchObject([{ state: "done", threadId: "thr_1" }]);
       expect(ctx.spawnCalls[0]).toMatchObject({
         sessionOptions: { mode: "plan" },
       });
@@ -814,7 +836,7 @@ describe("reconcile", () => {
     });
 
     it("starts the thread in build mode", () => {
-      expect(third.runs).toMatchObject([{ state: "started", threadId: "thr_1" }]);
+      expect(third.runs).toMatchObject([{ state: "done", threadId: "thr_1" }]);
       const input = ctx.spawnCalls[0]!.input as Array<{
         text: string;
         mentions: Array<Record<string, unknown>>;
@@ -1479,7 +1501,7 @@ describe("automatic archiving", () => {
       const board = await ctx.core.getBoard({ projectId: "proj_1", showArchived: true });
 
       expect(board.tasks[0]?.runs).toMatchObject([
-        { triggerId: "done-trigger", state: "started", threadId: "thr_1" },
+        { triggerId: "done-trigger", state: "done", threadId: "thr_1" },
       ]);
     });
   });
@@ -1664,7 +1686,7 @@ describe("quickAdd", () => {
 
       it("starts only the checked triggers", () => {
         expect(result.runs.map((run) => [run.triggerId, run.state, run.threadId])).toEqual([
-          ["s2", "started", "thr_1"],
+          ["s2", "done", "thr_1"],
         ]);
         expect(ctx.spawnCalls).toHaveLength(1);
       });
@@ -2114,7 +2136,7 @@ describe("quickAdd", () => {
 
       it("still starts the trigger", () => {
         expect(result.runs).toHaveLength(1);
-        expect(result.runs[0]).toMatchObject({ state: "started" });
+        expect(result.runs[0]).toMatchObject({ state: "done" });
       });
 
       it("reports the failed attachment", () => {
@@ -2400,7 +2422,7 @@ describe("quickAdd", () => {
       expect(
         result.runs.map((run) => [run.triggerName, run.state, run.threadId, run.error]),
       ).toEqual([
-        ["Good", "started", "thr_1", null],
+        ["Good", "done", "thr_1", null],
         ["Broken", "failed", null, "provider unavailable"],
       ]);
     });
@@ -2431,9 +2453,9 @@ describe("quickAdd", () => {
       });
     });
 
-    it("treats the run as started", () => {
+    it("keeps the thread ID on a retryable attachment failure", () => {
       expect(attached.runs).toMatchObject([
-        { state: "started", threadId: "thr_1", error: null },
+        { state: "failed", threadId: "thr_1", error: "attach failed" },
       ]);
     });
 
@@ -2505,7 +2527,7 @@ describe("runTask", () => {
         taskId: "task_1",
         triggerName: "Review",
         threadId: "thr_1",
-        state: "started",
+        state: "done",
         error: null,
       });
     });
@@ -2906,7 +2928,7 @@ describe("moveTask", () => {
 
       it("starts the status trigger", () => {
         expect(moved.runs.map((run) => [run.triggerId, run.state])).toEqual([
-          ["s_ip", "started"],
+          ["s_ip", "done"],
         ]);
         expect(ctx.spawnCalls).toHaveLength(1);
       });
@@ -4038,7 +4060,7 @@ describe("getBoard", () => {
           id: added.task.id,
           key: "TFT-1",
           status: "todo",
-          runs: [{ triggerId: "s1", state: "started", threadId: "thr_1" }],
+          runs: [{ triggerId: "s1", state: "done", threadId: "thr_1" }],
         });
       });
     });
@@ -4394,6 +4416,329 @@ describe("listSkills", () => {
 
     it("returns the skills response", () => {
       expect(result).toEqual({ skills: [] });
+    });
+  });
+});
+
+describe("durable trigger runs", () => {
+  function savePendingRun(ctx: CoreTestContext, now = 0): StoredRun {
+    return openStore(ctx.host.bb).createPendingRun({
+      bbProjectId: "proj_1",
+      task: makeTask(),
+      trigger: makeTrigger({ id: "s1", name: "Durable" }),
+      defaults: makeConfig().defaults,
+      statusEntryId: "status-entry-1",
+      now,
+    });
+  }
+
+  async function reloadCore(ctx: CoreTestContext, now: () => number, operationTimeoutMs = 5) {
+    let core: Core | undefined;
+    const reloaded = await ctx.host.harness.lifecycle.reload((bb) => {
+      core = createCore(bb, { now, operationTimeoutMs });
+    });
+    hosts.push(reloaded);
+    ctx.host = reloaded;
+    ctx.core = core!;
+  }
+
+  describe("launch persistence", () => {
+    let ctx: CoreTestContext;
+    let result: QuickAddResult;
+    let stateAtSpawn: string | undefined;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ triggers: { todo: [makeTrigger({ id: "s1" })] } }),
+      });
+      ctx.control.spawnHandler = async () => {
+        stateAtSpawn = openStore(ctx.host.bb).listRuns()[0]?.state;
+        return { id: "thr_1" };
+      };
+      result = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+    });
+
+    it("persists a pending run before attempting the spawn", () => {
+      expect(stateAtSpawn).toBe("pending");
+      expect(result.runs[0]?.state).toBe("done");
+    });
+
+    it("seeds the thread with its run idempotency metadata", () => {
+      const stored = openStore(ctx.host.bb).getRun(result.runs[0]!.id)!;
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        pluginMetadata: {
+          thinFactoryRunId: stored.id,
+          thinFactoryRunIdempotencyKey: stored.idempotencyKey,
+        },
+      });
+    });
+  });
+
+  describe("restart recovery", () => {
+    let time: number;
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      time = 0;
+      ctx = await setup({ now: () => time, operationTimeoutMs: 5 });
+    });
+
+    it("recovers a persisted pending run without duplicating it", async () => {
+      const pending = savePendingRun(ctx);
+      await reloadCore(ctx, () => time);
+      let stateAtSpawn: string | undefined;
+      ctx.control.spawnHandler = async () => {
+        stateAtSpawn = openStore(ctx.host.bb).getRun(pending.id)?.state;
+        return { id: "thr_recovered" };
+      };
+
+      const [run] = await ctx.core.recoverRuns();
+
+      expect(run).toMatchObject({ id: pending.id, state: "done", threadId: "thr_recovered" });
+      expect(stateAtSpawn).toBe("pending");
+      expect(ctx.spawnCalls).toHaveLength(1);
+      expect(await ctx.core.recoverRuns()).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+
+    it("adopts a thread whose spawn response was lost before restart", async () => {
+      const pending = savePendingRun(ctx);
+      const store = openStore(ctx.host.bb);
+      const claimed = store.beginRunAttempt(pending.id, 0, 8)!;
+      store.markSpawnAttempted(pending.id, {
+        attemptCount: claimed.attemptCount,
+        leaseUntil: 8,
+      });
+      time = 20;
+      await reloadCore(ctx, () => time);
+      ctx.host.harness.sdk.stub("threads.list", async () => [
+        makeThreadResponse({ id: "thr_existing", projectId: "proj_1" }),
+      ]);
+      ctx.host.harness.sdk.stub("threads.experimental_listPluginMetadata", async () => ({
+        threads: [
+          {
+            threadId: "thr_existing",
+            metadata: { thinFactoryRunIdempotencyKey: pending.idempotencyKey },
+          },
+        ],
+      }));
+
+      const [run] = await ctx.core.recoverRuns();
+
+      expect(run).toMatchObject({ id: pending.id, state: "done", threadId: "thr_existing" });
+      expect(ctx.spawnCalls).toHaveLength(0);
+      expect(ctx.attachCalls).toEqual([{ taskId: "task_1", threadId: "thr_existing" }]);
+    });
+  });
+
+  describe("automatic retry after a transient spawn failure", () => {
+    let time: number;
+    let ctx: CoreTestContext;
+    let created: QuickAddResult;
+
+    beforeEach(async () => {
+      time = 0;
+      ctx = await setup({
+        now: () => time,
+        maxRunAttempts: 3,
+        retryBaseDelayMs: 10,
+        config: makeConfig({
+          triggers: { todo: [makeTrigger({ id: "once", firstEntryOnly: true })] },
+        }),
+      });
+      let attempts = 0;
+      ctx.control.failSpawn = () => {
+        attempts += 1;
+        return attempts === 1 ? new Error("temporary provider outage") : null;
+      };
+      created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["once"],
+      });
+    });
+
+    it("records the failure and schedules a retry", () => {
+      expect(created.runs[0]).toMatchObject({ state: "failed", error: "temporary provider outage" });
+    });
+
+    it("does not retry before the backoff expires", async () => {
+      expect(await ctx.core.recoverRuns()).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+
+    it("retries the same run after the backoff expires", async () => {
+      time = 10;
+      const [run] = await ctx.core.recoverRuns();
+      expect(run).toMatchObject({ id: created.runs[0]!.id, state: "done", threadId: "thr_2" });
+      expect(ctx.spawnCalls).toHaveLength(2);
+    });
+  });
+
+  describe("manual retry for a first-entry-only trigger", () => {
+    let ctx: CoreTestContext;
+    let created: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        maxRunAttempts: 1,
+        config: makeConfig({
+          triggers: { todo: [makeTrigger({ id: "once", firstEntryOnly: true })] },
+        }),
+      });
+      ctx.control.failSpawn = () => new Error("provider unavailable");
+      created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["once"],
+      });
+      ctx.control.failSpawn = null;
+    });
+
+    it("retries successfully without another status transition", async () => {
+      const run = await ctx.core.retryRun({ runId: created.runs[0]!.id });
+      expect(run).toMatchObject({ state: "done", threadId: "thr_2" });
+      expect(ctx.spawnCalls).toHaveLength(2);
+    });
+
+    it("does not consume another first entry after the retry", async () => {
+      await ctx.core.retryRun({ runId: created.runs[0]!.id });
+      await ctx.core.moveTask({ taskId: created.task.id, status: "in_progress" });
+      const reentry = await ctx.core.moveTask({ taskId: created.task.id, status: "todo" });
+      expect(reentry.runs).toEqual([]);
+      expect(ctx.spawnCalls).toHaveLength(2);
+    });
+  });
+
+  describe("retry after attachment failure", () => {
+    let ctx: CoreTestContext;
+    let created: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        maxRunAttempts: 1,
+        config: makeConfig({ triggers: { todo: [makeTrigger({ id: "s1" })] } }),
+      });
+      ctx.control.failAttach = true;
+      created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+      ctx.control.failAttach = false;
+    });
+
+    it("resumes the started run without spawning a duplicate thread", async () => {
+      expect(created.runs[0]).toMatchObject({ state: "failed", threadId: "thr_1" });
+      const run = await ctx.core.retryRun({ runId: created.runs[0]!.id });
+      expect(run).toMatchObject({ state: "done", threadId: "thr_1" });
+      expect(ctx.spawnCalls).toHaveLength(1);
+      expect(ctx.attachCalls).toEqual([{ taskId: created.task.id, threadId: "thr_1" }]);
+    });
+  });
+
+  describe("spawn timeouts", () => {
+    it("surfaces an actionable timeout error", async () => {
+      const ctx = await setup({
+        operationTimeoutMs: 5,
+        maxRunAttempts: 1,
+        config: makeConfig({ triggers: { todo: [makeTrigger({ id: "s1" })] } }),
+      });
+      ctx.control.spawnHandler = () => new Promise(() => {});
+
+      const result = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+
+      expect(result.runs[0]?.state).toBe("failed");
+      expect(result.runs[0]?.error).toContain("timed out after 5 ms");
+      expect(result.runs[0]?.error).toContain("Check BB and provider connectivity");
+    });
+
+    it("uses the original in-flight spawn when it resolves after a timeout", async () => {
+      let time = 0;
+      const ctx = await setup({
+        now: () => time,
+        operationTimeoutMs: 5,
+        maxRunAttempts: 3,
+        retryBaseDelayMs: 1,
+        config: makeConfig({ triggers: { todo: [makeTrigger({ id: "s1" })] } }),
+      });
+      let resolveSpawn: ((thread: { id: string }) => void) | undefined;
+      ctx.control.spawnHandler = () =>
+        new Promise((resolve) => {
+          resolveSpawn = resolve;
+        });
+      const created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["s1"],
+      });
+      expect(created.runs[0]?.state).toBe("failed");
+
+      time = 1;
+      const recovery = ctx.core.recoverRuns();
+      resolveSpawn!({ id: "thr_late" });
+      const [run] = await recovery;
+
+      expect(run).toMatchObject({ state: "done", threadId: "thr_late" });
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+  });
+
+  describe("multiple triggers for one transition", () => {
+    let ctx: CoreTestContext;
+    let created: QuickAddResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        maxRunAttempts: 1,
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({ id: "good", name: "Good" }),
+              makeTrigger({ id: "broken", name: "Broken" }),
+            ],
+          },
+        }),
+      });
+      ctx.control.failSpawn = (args) =>
+        String((args as { title?: string }).title).includes("Broken")
+          ? new Error("provider unavailable")
+          : null;
+      created = await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Durable work",
+        status: "todo",
+        triggerIds: ["good", "broken"],
+      });
+      ctx.control.failSpawn = null;
+    });
+
+    it("retries only the failed trigger", async () => {
+      const failed = created.runs.find((run) => run.triggerId === "broken")!;
+      const retried = await ctx.core.retryRun({ runId: failed.id });
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+
+      expect(retried).toMatchObject({ state: "done", threadId: "thr_3" });
+      expect(board.tasks[0]?.runs.map((run) => [run.triggerId, run.state])).toEqual([
+        ["good", "done"],
+        ["broken", "done"],
+      ]);
+      expect(new Set(created.runs.map((run) => run.id)).size).toBe(2);
+      expect(ctx.spawnCalls).toHaveLength(3);
     });
   });
 });

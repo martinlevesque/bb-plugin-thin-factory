@@ -12,6 +12,7 @@ export default async function plugin(bb: BbPluginApi) {
     board_get: (input) => core.getBoard(input),
     quick_add: (input) => core.quickAdd(input),
     run_task: (input) => core.runTask(input),
+    retry_run: async (input) => ({ run: await core.retryRun(input) }),
     move_task: (input) => core.moveTask(input),
     edit_task: async (input) => ({ task: await core.editTask(input) }),
     set_task_type: async (input) => ({ task: await core.setTaskType(input) }),

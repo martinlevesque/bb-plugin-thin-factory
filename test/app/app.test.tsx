@@ -129,6 +129,9 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
       },
       runs: [],
     }),
+    retry_run: (input) => ({
+      run: makeBoardRun({ id: input.runId, state: "done" }),
+    }),
     move_task: (input) => ({
       task: {
         id: input.taskId,
@@ -1283,11 +1286,42 @@ describe("Thin Factory page", () => {
       });
     });
 
-    describe("failed run details", () => {
-      const longError = `provider unavailable\n${"stack detail ".repeat(40)}`.trim();
+    describe("pending runs", () => {
       let slot: RenderedSlot;
 
       beforeEach(async () => {
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          tasks: [
+            makeBoardTask({
+              runs: [
+                makeBoardRun({
+                  state: "pending",
+                  threadId: null,
+                  triggerName: "Waiting",
+                }),
+              ],
+            }),
+          ],
+        });
+        await slot.findByText("Waiting: pending");
+      });
+
+      it("shows a pending indicator instead of a launch failure", () => {
+        expect(slot.getByRole("img", { name: "Pending" })).toBeTruthy();
+        expect(
+          slot.queryByRole("button", { name: "Show failure details for Waiting on TFT-1" }),
+        ).toBeNull();
+      });
+    });
+
+    describe("failed run details", () => {
+      const longError = `provider unavailable\n${"stack detail ".repeat(40)}`.trim();
+      let slot: RenderedSlot;
+      let retryCalls: string[];
+
+      beforeEach(async () => {
+        retryCalls = [];
         const task = makeBoardTask({
           id: "t1",
           key: "TFT-1",
@@ -1327,6 +1361,18 @@ describe("Thin Factory page", () => {
           tasks: [task],
           threads: {
             thr_failed: makeThreadState("error"),
+          },
+          rpc: {
+            retry_run: (input) => {
+              retryCalls.push(input.runId);
+              return {
+                run: makeBoardRun({
+                  id: input.runId,
+                  state: "done",
+                  threadId: "thr_retried",
+                }),
+              };
+            },
           },
         });
         await slot.findByText("Status icons");
@@ -1388,6 +1434,22 @@ describe("Thin Factory page", () => {
           ]),
         );
         expect(slot.queryByRole("dialog", { name: "Failure details for Errored" })).toBeNull();
+      });
+
+      it("retries a failed launch and closes the details on success", async () => {
+        const dialog = await openFailureDialog("Spawn failed");
+        fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+
+        await waitFor(() => expect(retryCalls).toEqual(["run_failed_spawn"]));
+        await waitFor(() => {
+          expect(slot.queryByRole("dialog", { name: "Failure details for Spawn failed" })).toBeNull();
+        });
+        expect(slot.getByText("Retried run for TFT-1 · started 1 thread")).toBeTruthy();
+      });
+
+      it("does not offer to respawn a thread that failed after launch", async () => {
+        const dialog = await openFailureDialog("Errored");
+        expect(within(dialog).queryByRole("button", { name: "Retry" })).toBeNull();
       });
 
       it("closes the failure details dialog", async () => {

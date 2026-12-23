@@ -22,6 +22,9 @@ export type TriggerEnvironment = (typeof TRIGGER_ENVIRONMENTS)[number];
 
 export const DEFAULT_TRIGGER_ENVIRONMENT: TriggerEnvironment = "worktree";
 
+export const RUN_STATES = ["pending", "started", "done", "failed"] as const;
+export type RunState = (typeof RUN_STATES)[number];
+
 export const TASK_TYPES = [
   "documentation",
   "task",
@@ -154,7 +157,7 @@ export interface BoardRun {
   triggerId: string;
   triggerName: string;
   threadId: string | null;
-  state: "started" | "failed";
+  state: RunState;
   error: string | null;
   createdAt: number;
 }
