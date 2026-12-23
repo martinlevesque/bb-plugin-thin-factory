@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, type FakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createCore } from "../../server/core";
+import { configSchema, rpcContract } from "../../server/contract";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_LIMIT_LABEL,
   TASK_STATUSES,
+  TASK_TYPES,
   type PromptDraft,
   type QuickAddAttachment,
   type SkillOption,
@@ -31,6 +33,7 @@ type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
 type RunTaskResult = Awaited<ReturnType<Core["runTask"]>>;
 type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
 type RenameTaskResult = Awaited<ReturnType<Core["renameTask"]>>;
+type SetTaskTypeResult = Awaited<ReturnType<Core["setTaskType"]>>;
 type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
 
 const DUPLICATE_LINK_ERROR =
@@ -1101,6 +1104,57 @@ describe("reconcile", () => {
     });
   });
 
+  describe("Any task type trigger filtering on transitions", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          enabledStatuses: ["backlog", "todo"],
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "any-plan",
+                name: "Any plan",
+                taskType: "any",
+                prompt: { text: "Plan", mentions: [] },
+              }),
+              makeTrigger({
+                id: "bug-fix",
+                name: "Fix bug",
+                taskType: "bug",
+                prompt: { text: "Fix bug", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    describe.each(TASK_TYPES)("when a %s task enters the status", (taskType) => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        const created = await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: "Do work",
+          status: "backlog",
+          taskType,
+          triggerIds: [],
+        });
+        ctx.setTaskStatus(created.task.id, "todo");
+        result = await ctx.core.reconcile();
+      });
+
+      it("starts the matching Any and exact triggers once", () => {
+        const expected = taskType === "bug" ? ["any-plan", "bug-fix"] : ["any-plan"];
+        expect(result.runs.map((run) => run.triggerId)).toEqual(expected);
+        expect(ctx.spawnCalls).toHaveLength(expected.length);
+      });
+    });
+  });
+
   describe("recording status entries without runnable triggers", () => {
     let ctx: CoreTestContext;
     let firstEntry: ReconcileResult;
@@ -1793,6 +1847,12 @@ describe("quickAdd", () => {
                 taskType: "bug",
                 prompt: { text: "Fix bug", mentions: [] },
               }),
+              makeTrigger({
+                id: "any-review",
+                name: "Any review",
+                taskType: "any",
+                prompt: { text: "Review", mentions: [] },
+              }),
             ],
           },
         }),
@@ -1844,6 +1904,68 @@ describe("quickAdd", () => {
       it("starts the bug trigger", () => {
         expect(created.runs.map((run) => run.triggerId)).toEqual(["bug-fix"]);
         expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when selecting Any and exact triggers together for a bug task", () => {
+      let created: QuickAddResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: "Crash",
+          status: "todo",
+          taskType: "bug",
+          triggerIds: ["bug-fix", "any-review"],
+        });
+      });
+
+      it("starts each matching trigger once", () => {
+        expect(created.runs.map((run) => run.triggerId)).toEqual(["bug-fix", "any-review"]);
+        expect(ctx.spawnCalls).toHaveLength(2);
+      });
+    });
+
+    describe.each(TASK_TYPES)("when selecting an Any trigger for a %s task", (taskType) => {
+      let created: QuickAddResult;
+
+      beforeEach(async () => {
+        created = await ctx.core.quickAdd({
+          projectId: "proj_1",
+          prompt: "Do work",
+          status: "todo",
+          taskType,
+          triggerIds: ["any-review"],
+        });
+      });
+
+      it("starts the Any trigger", () => {
+        expect(created.runs.map((run) => run.triggerId)).toEqual(["any-review"]);
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+
+    describe("when selecting a nonconcrete task type", () => {
+      let error: Error | null;
+
+      beforeEach(async () => {
+        error = await captureError(
+          ctx.core.quickAdd({
+            projectId: "proj_1",
+            prompt: "Do work",
+            status: "todo",
+            taskType: "any" as never,
+            triggerIds: [],
+          }),
+        );
+      });
+
+      it("rejects the task type", () => {
+        expect(error?.message).toBe("Task type must be a concrete task type.");
+      });
+
+      it("does not create a task", () => {
+        expect(ctx.createInputs).toHaveLength(0);
       });
     });
   });
@@ -3166,6 +3288,160 @@ describe("renameTask", () => {
   });
 });
 
+describe("setTaskType", () => {
+  let ctx: CoreTestContext;
+
+  beforeEach(async () => {
+    ctx = await setup({
+      config: makeConfig({
+        triggers: {
+          todo: [
+            makeTrigger({
+              id: "task-plan",
+              name: "Task plan",
+              taskType: "task",
+              prompt: { text: "Plan task", mentions: [] },
+            }),
+            makeTrigger({
+              id: "bug-fix",
+              name: "Fix bug",
+              taskType: "bug",
+              prompt: { text: "Fix bug", mentions: [] },
+            }),
+            makeTrigger({
+              id: "any-plan",
+              name: "Any plan",
+              taskType: "any",
+              prompt: { text: "Plan any", mentions: [] },
+            }),
+          ],
+        },
+      }),
+      tasks: [makeTask({ id: "t1", title: "Direct task", status: "backlog" })],
+    });
+    await ctx.core.reconcile();
+  });
+
+  describe("when changing a task to bug", () => {
+    let updated: SetTaskTypeResult;
+    let signalsBefore: number;
+
+    beforeEach(async () => {
+      signalsBefore = ctx.host.harness.inspection.realtimeSignals.length;
+      updated = await ctx.core.setTaskType({ taskId: "t1", taskType: "bug" });
+    });
+
+    it("returns the updated task summary", () => {
+      expect(updated).toEqual({
+        id: "t1",
+        key: "TFT-1",
+        title: "Direct task",
+        status: "backlog",
+        taskType: "bug",
+      });
+    });
+
+    it("stores the edited type on the board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks.find((task) => task.id === "t1")).toMatchObject({ taskType: "bug" });
+    });
+
+    it("does not start status triggers", () => {
+      expect(ctx.spawnCalls).toHaveLength(0);
+    });
+
+    it("publishes a board update for the task's project", () => {
+      expect(ctx.host.harness.inspection.realtimeSignals.slice(signalsBefore)).toContainEqual({
+        channel: "board-changed",
+        payload: { projectId: "tp_1" },
+      });
+    });
+
+    describe("after reloading the core", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        const reloaded = createCore(ctx.host.bb);
+        board = await reloaded.getBoard({ projectId: "proj_1" });
+      });
+
+      it("keeps the edited task type", () => {
+        expect(board.tasks.find((task) => task.id === "t1")).toMatchObject({ taskType: "bug" });
+      });
+    });
+
+    describe("on the next reconcile without a status change", () => {
+      let result: ReconcileResult;
+
+      beforeEach(async () => {
+        result = await ctx.core.reconcile();
+      });
+
+      it("does not start triggers", () => {
+        expect(result).toMatchObject({ transitions: 0, runs: [] });
+        expect(ctx.spawnCalls).toHaveLength(0);
+      });
+    });
+
+    describe("when the task later moves to todo", () => {
+      let moved: MoveTaskResult;
+
+      beforeEach(async () => {
+        moved = await ctx.core.moveTask({ taskId: "t1", status: "todo" });
+      });
+
+      it("uses the edited type's triggers together with Any triggers", () => {
+        expect(moved.runs.map((run) => run.triggerId)).toEqual(["bug-fix", "any-plan"]);
+        expect(ctx.spawnCalls).toHaveLength(2);
+      });
+    });
+  });
+
+  describe("when setting the current type", () => {
+    let signalsBefore: number;
+    let result: SetTaskTypeResult;
+
+    beforeEach(async () => {
+      signalsBefore = ctx.host.harness.inspection.realtimeSignals.length;
+      result = await ctx.core.setTaskType({ taskId: "t1", taskType: "task" });
+    });
+
+    it("keeps the type without publishing a board update", () => {
+      expect(result.taskType).toBe("task");
+      expect(
+        ctx.host.harness.inspection.realtimeSignals
+          .slice(signalsBefore)
+          .filter((signal) => signal.channel === "board-changed"),
+      ).toEqual([]);
+    });
+  });
+
+  describe("when the requested task type is not concrete", () => {
+    let error: Error | null;
+
+    beforeEach(async () => {
+      error = await captureError(
+        ctx.core.setTaskType({ taskId: "t1", taskType: "any" as never }),
+      );
+    });
+
+    it("rejects the task type", () => {
+      expect(error?.message).toBe("Task type must be a concrete task type.");
+    });
+
+    it("keeps the original task type", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks.find((task) => task.id === "t1")).toMatchObject({ taskType: "task" });
+    });
+  });
+
+  it("rejects an unknown task", async () => {
+    await expect(ctx.core.setTaskType({ taskId: "missing", taskType: "bug" })).rejects.toThrow(
+      "Task not found",
+    );
+  });
+});
+
 describe("config", () => {
   describe("defaults", () => {
     let ctx: CoreTestContext;
@@ -3216,6 +3492,32 @@ describe("config", () => {
           (signal) => signal.channel === "config-changed",
         ),
       ).toBe(true);
+    });
+  });
+
+  describe("saving an Any task type trigger", () => {
+    let ctx: CoreTestContext;
+    const config = makeConfig({
+      triggers: {
+        todo: [
+          makeTrigger({
+            id: "any-review",
+            name: "Any review",
+            taskType: "any",
+            prompt: { text: "Review it", mentions: [] },
+          }),
+        ],
+      },
+    });
+
+    beforeEach(async () => {
+      ctx = await setup();
+      await ctx.core.saveConfig(config);
+    });
+
+    it("persists the Any trigger across reloads", async () => {
+      const reloaded = createCore(ctx.host.bb);
+      expect(await reloaded.getConfig()).toEqual(config);
     });
   });
 
@@ -3510,6 +3812,50 @@ describe("config", () => {
         expect(saved).toMatchObject({ enabledStatuses: ["todo"] });
       });
     });
+  });
+});
+
+describe("RPC schema validation", () => {
+  it("accepts Any trigger task types in config", () => {
+    const config = makeConfig({
+      triggers: { todo: [makeTrigger({ id: "any-review", taskType: "any" })] },
+    });
+    expect(configSchema.parse(config).triggers.todo[0]?.taskType).toBe("any");
+  });
+
+  it("rejects trigger task types outside the supported options", () => {
+    const config = makeConfig({
+      triggers: { todo: [makeTrigger({ id: "invalid", taskType: "unknown" as never })] },
+    });
+    expect(configSchema.safeParse(config).success).toBe(false);
+  });
+
+  it("rejects Any as a quick-add task type", () => {
+    const result = rpcContract.quick_add.input.safeParse({
+      projectId: "proj_1",
+      prompt: "Do work",
+      status: "todo",
+      taskType: "any",
+      triggerIds: [],
+      attachments: [],
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects Any when setting a task type", () => {
+    const result = rpcContract.set_task_type.input.safeParse({
+      taskId: "t1",
+      taskType: "any",
+    });
+    expect(result.success).toBe(false);
+  });
+
+  it("accepts a concrete task type when setting a task type", () => {
+    const result = rpcContract.set_task_type.input.safeParse({
+      taskId: "t1",
+      taskType: "bug",
+    });
+    expect(result.success).toBe(true);
   });
 });
 

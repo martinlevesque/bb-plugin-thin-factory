@@ -13,6 +13,7 @@ import { configSchema, rpcContract } from "../../server/contract";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_LIMIT_LABEL,
+  TASK_TYPES,
   type BoardProject,
   type BoardTask,
   type SkillOption,
@@ -144,6 +145,15 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
         title: input.title,
         status: "todo",
         taskType: "task",
+      },
+    }),
+    set_task_type: (input) => ({
+      task: {
+        id: input.taskId,
+        key: "TFT-1",
+        title: "Fix login",
+        status: "todo",
+        taskType: input.taskType,
       },
     }),
     unarchive_task: (input) => ({
@@ -947,6 +957,12 @@ describe("Thin Factory page", () => {
               taskType: "bug",
               prompt: { text: "Fix bug", mentions: [] },
             }),
+            makeTrigger({
+              id: "any-review",
+              name: "Any review",
+              taskType: "any",
+              prompt: { text: "Review any work", mentions: [] },
+            }),
           ],
         },
       });
@@ -979,8 +995,24 @@ describe("Thin Factory page", () => {
       const planCheckbox = slot.getByRole("checkbox", {
         name: "Plan it",
       }) as HTMLInputElement;
+      const anyCheckbox = slot.getByRole("checkbox", {
+        name: "Any review",
+      }) as HTMLInputElement;
       expect(planCheckbox.checked).toBe(true);
+      expect(anyCheckbox.checked).toBe(true);
       expect(slot.queryByRole("checkbox", { name: "Fix bug" })).toBeNull();
+    });
+
+    it("labels Any triggers with the Any task type", () => {
+      expect(slot.getByTitle("Any task type")).toBeTruthy();
+    });
+
+    it.each(TASK_TYPES)("keeps the Any trigger available for %s tasks", (taskType) => {
+      fireEvent.change(taskTypeSelect, { target: { value: taskType } });
+      const anyCheckbox = slot.getByRole("checkbox", {
+        name: "Any review",
+      }) as HTMLInputElement;
+      expect(anyCheckbox.checked).toBe(true);
     });
 
     it("offers investigation as a task type", () => {
@@ -1006,13 +1038,13 @@ describe("Thin Factory page", () => {
         await waitFor(() => expect(quickAddCalls).toHaveLength(1));
       });
 
-      it("sends the Documentation task type without task or bug triggers", () => {
+      it("sends Documentation with only the Any trigger", () => {
         expect(quickAddCalls[0]).toEqual({
           projectId: "proj_1",
           prompt: { text: "Document the plugin", mentions: [] },
           status: "todo",
           taskType: "documentation",
-          triggerIds: [],
+          triggerIds: ["any-review"],
           attachments: [],
         });
       });
@@ -1028,7 +1060,11 @@ describe("Thin Factory page", () => {
         const bugCheckbox = slot.getByRole("checkbox", {
           name: "Fix bug",
         }) as HTMLInputElement;
+        const anyCheckbox = slot.getByRole("checkbox", {
+          name: "Any review",
+        }) as HTMLInputElement;
         expect(bugCheckbox.checked).toBe(true);
+        expect(anyCheckbox.checked).toBe(true);
       });
 
       it("hides triggers for other task types", () => {
@@ -1044,13 +1080,13 @@ describe("Thin Factory page", () => {
           await waitFor(() => expect(quickAddCalls).toHaveLength(1));
         });
 
-        it("sends the selected task type and matching trigger", () => {
+        it("sends the selected task type with matching exact and Any triggers", () => {
           expect(quickAddCalls[0]).toEqual({
             projectId: "proj_1",
             prompt: { text: "Crash on checkout", mentions: [] },
             status: "todo",
             taskType: "bug",
-            triggerIds: ["bug-fix"],
+            triggerIds: ["bug-fix", "any-review"],
             attachments: [],
           });
         });
@@ -1059,29 +1095,113 @@ describe("Thin Factory page", () => {
   });
 
   describe("board tasks", () => {
-    describe("task type badge", () => {
+    describe("editing a task's type", () => {
       let slot: RenderedSlot;
+      let tasks: BoardTask[];
+      let setTypeCalls: Array<Record<string, unknown>>;
+      let setTypeError: Error | null;
 
       beforeEach(async () => {
+        setTypeCalls = [];
+        setTypeError = null;
+        tasks = [
+          makeBoardTask({
+            id: "t1",
+            key: "TFT-1",
+            title: "Status icons",
+            status: "todo",
+            taskType: "bug",
+          }),
+        ];
         slot = mountBoard({
           config: makeConfig({ enabledStatuses: ["todo"] }),
-          tasks: [
-            makeBoardTask({
-              id: "t1",
-              key: "TFT-1",
-              title: "Status icons",
-              status: "todo",
-              taskType: "bug",
+          rpc: {
+            board_get: () => ({
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
+              tasks,
             }),
-          ],
+            set_task_type: (input) => {
+              setTypeCalls.push(input as Record<string, unknown>);
+              if (setTypeError !== null) throw setTypeError;
+              tasks = tasks.map((task) =>
+                task.id === input.taskId ? { ...task, taskType: input.taskType } : task,
+              );
+              const task = tasks.find((entry) => entry.id === input.taskId)!;
+              return {
+                task: {
+                  id: task.id,
+                  key: task.key,
+                  title: task.title,
+                  status: task.status,
+                  taskType: task.taskType,
+                },
+              };
+            },
+          },
         });
         await slot.findByText("Status icons");
       });
 
-      it("renders the task type badge and color", () => {
-        const typeBadge = slot.getByRole("img", { name: "Bug task type" });
-        expect(typeBadge.getAttribute("data-task-type")).toBe("bug");
-        expect(typeBadge.getAttribute("style")).toContain("rgb(239, 68, 68)");
+      const typeSelect = () =>
+        slot.getByRole("combobox", {
+          name: "Task type for TFT-1",
+        }) as HTMLSelectElement;
+
+      it("renders the current type with its color and concrete options only", () => {
+        const select = typeSelect();
+        expect(select.value).toBe("bug");
+        expect(select.getAttribute("data-task-type")).toBe("bug");
+        expect(select.parentElement?.getAttribute("style")).toContain("rgb(239, 68, 68)");
+        expect(
+          within(select)
+            .getAllByRole("option")
+            .map((option) => (option as HTMLOptionElement).value),
+        ).toEqual([...TASK_TYPES]);
+        expect(within(select).queryByRole("option", { name: "Any task type" })).toBeNull();
+      });
+
+      it("does not call the type RPC for the current type", () => {
+        fireEvent.change(typeSelect(), { target: { value: "bug" } });
+        expect(setTypeCalls).toHaveLength(0);
+      });
+
+      describe("when changing the type to documentation", () => {
+        beforeEach(async () => {
+          fireEvent.change(typeSelect(), { target: { value: "documentation" } });
+          await waitFor(() => expect(setTypeCalls).toHaveLength(1));
+          await waitFor(() => expect(typeSelect().value).toBe("documentation"));
+        });
+
+        it("calls set_task_type with the task and concrete type", () => {
+          expect(setTypeCalls[0]).toEqual({ taskId: "t1", taskType: "documentation" });
+        });
+
+        it("updates the displayed task type", () => {
+          expect(typeSelect().value).toBe("documentation");
+          expect(typeSelect().getAttribute("data-task-type")).toBe("documentation");
+        });
+
+        it("announces the type change", () => {
+          expect(slot.getByText("Changed TFT-1 type to Documentation")).toBeTruthy();
+        });
+      });
+
+      describe("when the type update fails", () => {
+        beforeEach(async () => {
+          setTypeError = new Error("Type update failed");
+          fireEvent.change(typeSelect(), { target: { value: "documentation" } });
+          await slot.findByText("Type update failed");
+          await waitFor(() => expect(typeSelect().value).toBe("bug"));
+        });
+
+        it("shows the error", () => {
+          expect(slot.getByText("Type update failed")).toBeTruthy();
+        });
+
+        it("keeps the original type selected", () => {
+          expect(typeSelect().value).toBe("bug");
+        });
       });
     });
 
@@ -2292,6 +2412,8 @@ describe("Thin Factory page", () => {
           expect(card.draggable).toBe(false);
           expect(slot.queryByRole("button", { name: "Rename task TFT-9" })).toBeNull();
           expect(slot.queryByRole("combobox", { name: "Status for TFT-9" })).toBeNull();
+          expect(slot.queryByRole("combobox", { name: "Task type for TFT-9" })).toBeNull();
+          expect(within(card).getByRole("img", { name: "Task task type" })).toBeTruthy();
         });
 
         it("does not offer manual runs", () => {
@@ -2347,6 +2469,45 @@ describe("Thin Factory page", () => {
         const callsBeforeRealtime = boardCalls;
         await slot.behavior.emitRealtime("board-changed", { projectId: "proj_1" });
         await waitFor(() => expect(boardCalls).toBeGreaterThan(callsBeforeRealtime));
+      });
+    });
+
+    describe("realtime task type refresh", () => {
+      let slot: RenderedSlot;
+      let taskType: BoardTask["taskType"];
+
+      beforeEach(async () => {
+        taskType = "task";
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo"] }),
+          rpc: {
+            board_get: () => ({
+              projects: [makeBoardProject()],
+              selectedProjectId: "proj_1",
+              tasks: [
+                makeBoardTask({
+                  id: "t1",
+                  key: "TFT-1",
+                  title: "Fix login",
+                  status: "todo",
+                  taskType,
+                }),
+              ],
+            }),
+          },
+        });
+        await slot.findByText("Fix login");
+      });
+
+      it("refreshes the task type editor when board-changed is emitted", async () => {
+        taskType = "bug";
+        await slot.behavior.emitRealtime("board-changed", { projectId: "proj_1" });
+        await waitFor(() => {
+          const select = slot.getByRole("combobox", {
+            name: "Task type for TFT-1",
+          }) as HTMLSelectElement;
+          expect(select.value).toBe("bug");
+        });
       });
     });
   });
@@ -2613,6 +2774,14 @@ describe("Thin Factory settings", () => {
         expect(option.value).toBe("investigation");
       });
 
+      it("offers Any task type as a trigger filter", () => {
+        const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+        const option = within(taskType).getByRole("option", {
+          name: "Any task type",
+        }) as HTMLOptionElement;
+        expect(option.value).toBe("any");
+      });
+
       it("uses plan thread mode by default", () => {
         const mode = slot.getByLabelText("To do trigger 1 thread mode") as HTMLSelectElement;
         expect(mode.value).toBe("plan");
@@ -2695,6 +2864,64 @@ describe("Thin Factory settings", () => {
 
       it("saves the edited prompt text", () => {
         expect(saved!.triggers.todo[0]!.prompt.text).toBe("Check the issue");
+      });
+    });
+
+    describe("saving an Any task type trigger", () => {
+      let saved: ThinFactoryConfig | null;
+
+      beforeEach(async () => {
+        saved = null;
+        const slot = mountSettingsWith(makeConfig(), {
+          onSave: (config) => {
+            saved = config;
+          },
+        });
+        await slot.findByRole("button", { name: "Add trigger for To do" });
+        fireEvent.click(slot.getByRole("button", { name: "Add trigger for To do" }));
+        await slot.findByLabelText("To do trigger 1 task type");
+        fireEvent.change(slot.getByLabelText("To do trigger 1 task type"), {
+          target: { value: "any" },
+        });
+        fireEvent.change(slot.getByLabelText("To do trigger 1 prompt"), {
+          target: { value: "Review any task" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("saves Any as the trigger task type", () => {
+        expect(saved!.triggers.todo[0]).toMatchObject({
+          taskType: "any",
+          prompt: { text: "Review any task" },
+        });
+      });
+    });
+
+    describe("with an existing Any task type trigger", () => {
+      let slot: RenderedSlot;
+
+      beforeEach(async () => {
+        slot = mountSettingsWith(
+          makeConfig({
+            triggers: {
+              todo: [
+                makeTrigger({
+                  id: "any-trigger",
+                  name: "Any review",
+                  taskType: "any",
+                  prompt: { text: "Review any task", mentions: [] },
+                }),
+              ],
+            },
+          }),
+        );
+        await slot.findByLabelText("To do trigger 1 task type");
+      });
+
+      it("loads the Any trigger task type", () => {
+        const taskType = slot.getByLabelText("To do trigger 1 task type") as HTMLSelectElement;
+        expect(taskType.value).toBe("any");
       });
     });
 

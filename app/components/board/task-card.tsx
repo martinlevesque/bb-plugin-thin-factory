@@ -1,12 +1,17 @@
 import { useState } from "react";
 import { UrlLink } from "@get-bb/plugin-sdk/app";
-import type { BoardTask, TaskStatus } from "../../../shared/model";
+import {
+  TASK_TYPES,
+  type BoardTask,
+  type TaskStatus,
+  type TaskType,
+} from "../../../shared/model";
 import type { RunTaskInput } from "../../use-board-state";
 import { SECONDARY_BUTTON_SMALL, SELECT_SMALL_CLASS, TEXTAREA_CLASS } from "../../styles";
-import { STATUS_LABELS } from "../../labels";
+import { STATUS_LABELS, TASK_TYPE_LABELS } from "../../labels";
 import { ModalDialog } from "../modal-dialog";
 import { RunChip } from "../run-chip";
-import { TaskTypeBadge } from "../task-type";
+import { TaskTypeBadge, TaskTypeBadgeFrame } from "../task-type";
 import { ManualRunDialog } from "./manual-run-dialog";
 
 interface TaskCardProps {
@@ -20,6 +25,7 @@ interface TaskCardProps {
   onDragEnd: () => void;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onRenameTask: (task: BoardTask, title: string) => Promise<boolean>;
+  onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
   onRunTask: (task: BoardTask, input: RunTaskInput) => Promise<boolean>;
   onUnarchiveTask: (task: BoardTask) => Promise<void>;
   onOpenThread: (threadId: string) => void;
@@ -108,12 +114,14 @@ export function TaskCard({
   onDragEnd,
   onMoveTask,
   onRenameTask,
+  onSetTaskType,
   onRunTask,
   onUnarchiveTask,
   onOpenThread,
 }: TaskCardProps) {
   const [renaming, setRenaming] = useState(false);
   const [addingRun, setAddingRun] = useState(false);
+  const [updatingType, setUpdatingType] = useState(false);
   const [draftTitle, setDraftTitle] = useState(task.title);
   const [saving, setSaving] = useState(false);
   const [unarchiving, setUnarchiving] = useState(false);
@@ -143,6 +151,16 @@ export function TaskCard({
     }
   };
 
+  const updateTaskType = async (taskType: TaskType) => {
+    if (updatingType) return;
+    setUpdatingType(true);
+    try {
+      await onSetTaskType(task, taskType);
+    } finally {
+      setUpdatingType(false);
+    }
+  };
+
   const unarchive = async () => {
     if (unarchiving) return;
     setUnarchiving(true);
@@ -155,9 +173,9 @@ export function TaskCard({
 
   return (
     <article
-      draggable={!archived && !movingDisabled && !renaming && !addingRun}
+      draggable={!archived && !movingDisabled && !renaming && !addingRun && !updatingType}
       onDragStart={(event) => {
-        if (archived || movingDisabled || renaming || addingRun) {
+        if (archived || movingDisabled || renaming || addingRun || updatingType) {
           event.preventDefault();
           return;
         }
@@ -167,7 +185,9 @@ export function TaskCard({
       }}
       onDragEnd={onDragEnd}
       className={`space-y-1.5 rounded-md border border-border p-2 transition-opacity ${
-        archived || movingDisabled || renaming || addingRun ? "" : "cursor-grab active:cursor-grabbing"
+        archived || movingDisabled || renaming || addingRun || updatingType
+          ? ""
+          : "cursor-grab active:cursor-grabbing"
       } ${dragging ? "opacity-50" : ""}`}
     >
       <div className="flex flex-wrap items-center gap-1.5">
@@ -201,7 +221,29 @@ export function TaskCard({
         >
           {task.key}
         </UrlLink>
-        <TaskTypeBadge taskType={task.taskType} />
+        {archived ? (
+          <TaskTypeBadge taskType={task.taskType} />
+        ) : (
+          <TaskTypeBadgeFrame taskType={task.taskType}>
+            <select
+              aria-label={`Task type for ${task.key}`}
+              value={task.taskType}
+              data-task-type={task.taskType}
+              disabled={movingDisabled || renaming || addingRun || updatingType}
+              onChange={(event) => {
+                const nextTaskType = event.target.value as TaskType;
+                if (nextTaskType !== task.taskType) void updateTaskType(nextTaskType);
+              }}
+              className="max-w-[7rem] min-w-0 cursor-pointer bg-transparent text-[10px] font-medium leading-none outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default disabled:opacity-50"
+            >
+              {TASK_TYPES.map((taskType) => (
+                <option key={taskType} value={taskType}>
+                  {TASK_TYPE_LABELS[taskType]}
+                </option>
+              ))}
+            </select>
+          </TaskTypeBadgeFrame>
+        )}
         <span className="min-w-0 break-words text-sm font-medium">{task.title}</span>
         {archived ? (
           <span className="text-xs text-muted-foreground">{STATUS_LABELS[task.status]}</span>

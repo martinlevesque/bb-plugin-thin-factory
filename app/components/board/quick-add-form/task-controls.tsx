@@ -6,7 +6,12 @@ import type {
 } from "../../../../shared/model";
 import { TASK_TYPES } from "../../../../shared/model";
 import { triggerDisplayName } from "../../../../shared/prompt";
-import { STATUS_LABELS, TASK_TYPE_COLORS, TASK_TYPE_LABELS } from "../../../labels";
+import {
+  STATUS_LABELS,
+  TASK_TYPE_LABELS,
+  TRIGGER_TASK_TYPE_COLORS,
+  TRIGGER_TASK_TYPE_LABELS,
+} from "../../../labels";
 import { PRIMARY_BUTTON, SELECT_CLASS } from "../../../styles";
 import { TaskTypeGlyph } from "../../task-type";
 
@@ -121,9 +126,9 @@ export function TaskControls({
               />
               <span
                 aria-hidden="true"
-                title={TASK_TYPE_LABELS[trigger.taskType]}
+                title={TRIGGER_TASK_TYPE_LABELS[trigger.taskType]}
                 data-task-type={trigger.taskType}
-                style={{ color: TASK_TYPE_COLORS[trigger.taskType] }}
+                style={{ color: TRIGGER_TASK_TYPE_COLORS[trigger.taskType] }}
                 className="inline-flex shrink-0"
               >
                 <TaskTypeGlyph taskType={trigger.taskType} className="h-3 w-3" />

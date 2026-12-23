@@ -11,6 +11,8 @@ import {
   defaultConfig,
   multipleLinkedTasksProjectsMessage,
   isDefaultsReady,
+  isTaskType,
+  triggersForTaskType,
   type AttachmentFailure,
   type BoardData,
   type BoardProject,
@@ -128,6 +130,11 @@ export interface RenameTaskArgs {
   title: string;
 }
 
+export interface SetTaskTypeArgs {
+  taskId: string;
+  taskType: TaskType;
+}
+
 export interface UnarchiveTaskArgs {
   taskId: string;
 }
@@ -144,6 +151,7 @@ export interface ThinFactoryCore {
   runTask(input: RunTaskArgs): Promise<MutationResult>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
   renameTask(input: RenameTaskArgs): Promise<TaskSummary>;
+  setTaskType(input: SetTaskTypeArgs): Promise<TaskSummary>;
   unarchiveTask(input: UnarchiveTaskArgs): Promise<TaskSummary>;
   getBoard(input: BoardGetArgs): Promise<BoardData>;
   getConfig(): Promise<ThinFactoryConfig>;
@@ -197,11 +205,9 @@ function summarizeTask(
   return { id: task.id, key: task.key, title: task.title, status: task.status, taskType };
 }
 
-function triggersForTaskType(
-  triggers: readonly Trigger[],
-  taskType: TaskType,
-): Trigger[] {
-  return triggers.filter((trigger) => trigger.taskType === taskType);
+function requireTaskType(value: unknown): TaskType {
+  if (!isTaskType(value)) throw new Error("Task type must be a concrete task type.");
+  return value;
 }
 
 function tasksSignature(tasks: readonly TasksTask[]): string {
@@ -433,7 +439,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (!config.enabledStatuses.includes(input.status)) {
         throw new Error("That status is not enabled in Thin Factory settings.");
       }
-      const taskType = input.taskType ?? DEFAULT_TASK_TYPE;
+      const taskType = requireTaskType(input.taskType ?? DEFAULT_TASK_TYPE);
       const triggers = triggersForTaskType(config.triggers[input.status], taskType);
       const requestedIds = new Set(input.triggerIds);
       for (const triggerId of requestedIds) {
@@ -657,6 +663,21 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       return summarizeTask(updated, taskType);
     });
 
+  const setTaskType = (input: SetTaskTypeArgs) =>
+    runExclusive(async (): Promise<TaskSummary> => {
+      const taskType = requireTaskType(input.taskType);
+      const current = await tasks.getTask(input.taskId);
+      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      const previousTaskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
+      if (previousTaskType === taskType) {
+        return summarizeTask(current, taskType);
+      }
+
+      store.setTaskType(current.id, taskType);
+      bb.realtime.publish("board-changed", { projectId: current.projectId });
+      return summarizeTask(current, taskType);
+    });
+
   const unarchiveTask = (input: UnarchiveTaskArgs) =>
     runExclusive(async (): Promise<TaskSummary> => {
       const current = await tasks.getTask(input.taskId);
@@ -824,6 +845,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     runTask,
     moveTask,
     renameTask,
+    setTaskType,
     unarchiveTask,
     getBoard,
     getConfig,

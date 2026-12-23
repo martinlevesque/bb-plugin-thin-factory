@@ -3,6 +3,7 @@ import type {
   TaskType,
   ThreadMode,
   TriggerEnvironment,
+  TriggerTaskType,
 } from "../shared/model";
 
 export const STATUS_LABELS: Record<TaskStatus, string> = {
@@ -30,6 +31,16 @@ export const TASK_TYPE_COLORS: Record<TaskType, string> = {
   pr_review: "#a855f7",
   research: "#f59e0b",
   investigation: "#14b8a6",
+};
+
+export const TRIGGER_TASK_TYPE_LABELS: Record<TriggerTaskType, string> = {
+  any: "Any task type",
+  ...TASK_TYPE_LABELS,
+};
+
+export const TRIGGER_TASK_TYPE_COLORS: Record<TriggerTaskType, string> = {
+  any: "#94a3b8",
+  ...TASK_TYPE_COLORS,
 };
 
 export const THREAD_MODE_LABELS: Record<ThreadMode, string> = {

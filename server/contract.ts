@@ -10,12 +10,14 @@ import {
   TASK_TYPES,
   THREAD_MODES,
   TRIGGER_ENVIRONMENTS,
+  TRIGGER_TASK_TYPES,
   isDefaultsReady,
 } from "../shared/model";
 import { promptMentionToken } from "../shared/prompt";
 
 const taskStatusSchema = z.enum(TASK_STATUSES);
 const taskTypeSchema = z.enum(TASK_TYPES);
+const triggerTaskTypeSchema = z.enum(TRIGGER_TASK_TYPES);
 const permissionModeSchema = z.enum(PERMISSION_MODES);
 const threadModeSchema = z.enum(THREAD_MODES);
 const triggerEnvironmentSchema = z.enum(TRIGGER_ENVIRONMENTS);
@@ -118,7 +120,7 @@ const triggerSchema = z
   .object({
     id: z.string().min(1).max(200),
     name: z.string().max(120),
-    taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
+    taskType: triggerTaskTypeSchema.default(DEFAULT_TASK_TYPE),
     environment: triggerEnvironmentSchema.default(DEFAULT_TRIGGER_ENVIRONMENT),
     mode: threadModeSchema.default(DEFAULT_THREAD_MODE),
     prompt: promptDraftSchema,
@@ -327,6 +329,15 @@ export const rpcContract = defineRpcContract({
       .object({
         taskId: z.string(),
         title: z.string().trim().min(1, "Task title cannot be empty."),
+      })
+      .strict(),
+    output: z.object({ task: taskSummarySchema }),
+  },
+  set_task_type: {
+    input: z
+      .object({
+        taskId: z.string(),
+        taskType: taskTypeSchema,
       })
       .strict(),
     output: z.object({ task: taskSummarySchema }),

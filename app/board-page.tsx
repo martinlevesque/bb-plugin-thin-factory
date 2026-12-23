@@ -59,6 +59,7 @@ export function ThinFactoryPage() {
         defaultsReady={state.defaultsReady}
         onMoveTask={state.moveTask}
         onRenameTask={state.renameTask}
+        onSetTaskType={state.setTaskType}
         onRunTask={state.runTask}
         onUnarchiveTask={state.unarchiveTask}
         onOpenThread={(threadId) => navigate.toThread(threadId, { split: true })}
