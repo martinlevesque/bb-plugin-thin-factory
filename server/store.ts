@@ -89,6 +89,7 @@ const MIGRATIONS = [
   `UPDATE runs SET state = 'done', updated_at = created_at WHERE state = 'started'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS runs_idempotency_idx
     ON runs(idempotency_key) WHERE idempotency_key IS NOT NULL`,
+  `ALTER TABLE runs ADD COLUMN spawn_uncertain INTEGER NOT NULL DEFAULT 0`,
 ];
 
 const runLaunchTaskSchema = z
@@ -122,6 +123,7 @@ export interface StoredRun extends BoardRun {
   nextAttemptAt: number | null;
   updatedAt: number;
   spawnAttempted: boolean;
+  spawnUncertain: boolean;
 }
 
 export interface RunClaim {
@@ -147,6 +149,7 @@ interface RunRow {
   next_attempt_at: number | null;
   updated_at: number;
   spawn_attempted: number;
+  spawn_uncertain: number;
 }
 
 export interface CreatePendingRunArgs {
@@ -181,6 +184,8 @@ export interface TaskStore {
   listRecoverableRuns(now: number): StoredRun[];
   beginRunAttempt(runId: string, now: number, leaseUntil: number): StoredRun | null;
   markSpawnAttempted(runId: string, claim: RunClaim): void;
+  setSpawnUncertain(runId: string, claim: RunClaim, uncertain: boolean): void;
+  clearSpawnUncertain(runId: string): void;
   markRunStarted(runId: string, threadId: string, claim: RunClaim, now: number): StoredRun;
   markRunDone(runId: string, claim: RunClaim, now: number): StoredRun;
   markRunFailed(
@@ -204,7 +209,7 @@ export interface TaskStore {
 
 const RUN_SELECT = `SELECT id, task_id, task_key, task_title, task_status, trigger_id, trigger_name,
   thread_id, state, error, created_at, idempotency_key, launch_json, attempt_count,
-  next_attempt_at, updated_at, spawn_attempted FROM runs`;
+  next_attempt_at, updated_at, spawn_attempted, spawn_uncertain FROM runs`;
 
 export function toBoardRun(run: StoredRun): BoardRun {
   return {
@@ -251,6 +256,7 @@ function storedRun(row: RunRow): StoredRun {
     nextAttemptAt: row.next_attempt_at,
     updatedAt: row.updated_at,
     spawnAttempted: row.spawn_attempted > 0,
+    spawnUncertain: row.spawn_uncertain > 0,
   };
 }
 
@@ -484,10 +490,22 @@ function createStore(db: Db): TaskStore {
         WHERE id = ? AND attempt_count = ? AND next_attempt_at = ?`,
       ).run(runId, expected.attemptCount, expected.leaseUntil);
     },
+    setSpawnUncertain(runId, claim, uncertain) {
+      db.prepare(
+        `UPDATE runs SET spawn_uncertain = ?
+        WHERE id = ? AND attempt_count = ? AND next_attempt_at = ?`,
+      ).run(uncertain ? 1 : 0, runId, claim.attemptCount, claim.leaseUntil);
+    },
+    clearSpawnUncertain(runId) {
+      db.prepare(
+        "UPDATE runs SET spawn_uncertain = 0 WHERE id = ? AND thread_id IS NULL",
+      ).run(runId);
+    },
     markRunStarted(runId, threadId, claim, now) {
       const expected = claim;
       db.prepare(
-        `UPDATE runs SET state = 'started', thread_id = ?, error = NULL, updated_at = ?
+        `UPDATE runs SET state = 'started', thread_id = ?, error = NULL,
+          spawn_uncertain = 0, updated_at = ?
         WHERE id = ? AND attempt_count = ? AND next_attempt_at = ?`,
       ).run(threadId, now, runId, expected.attemptCount, expected.leaseUntil);
       return requireRun(runId);

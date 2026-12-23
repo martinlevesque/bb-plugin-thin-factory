@@ -876,16 +876,24 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       if (current === null) throw new Error(`Task not found: ${input.taskId}`);
       const archived = store.listArchivedTaskIds().has(current.id);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
-      if (current.status === input.status) {
+      const previousState = store.loadTaskStates().get(current.id);
+      const recoverCurrentTransition =
+        current.status === input.status &&
+        store.isSeeded() &&
+        previousState?.status !== current.status;
+      if (current.status === input.status && !recoverCurrentTransition) {
         store.upsertTaskState(current, now());
         return { task: summarizeTask(current, taskType), runs: [] };
       }
 
-      const updated = await tasks.updateTask({
-        taskId: input.taskId,
-        status: input.status,
-        authorName: "Thin Factory",
-      });
+      const updated =
+        current.status === input.status
+          ? current
+          : await tasks.updateTask({
+              taskId: input.taskId,
+              status: input.status,
+              authorName: "Thin Factory",
+            });
       const entryTimestamp = now();
       const potentialTriggers = automaticTransitionTriggers({
         config,
@@ -1131,6 +1139,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
           lastWarning = message;
         }
       }
+      if (signal.aborted) break;
       try {
         await recoverRuns();
         lastRecoveryWarning = null;

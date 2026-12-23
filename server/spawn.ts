@@ -113,11 +113,22 @@ export function buildTaskContext(
   return parts.join("\n\n");
 }
 
+class OperationTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OperationTimeoutError";
+  }
+}
+
 async function withTimeout<T>(operation: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${ms} ms. Check BB and provider connectivity.`));
+      reject(
+        new OperationTimeoutError(
+          `${label} timed out after ${ms} ms. Check BB and provider connectivity.`,
+        ),
+      );
     }, ms);
   });
   try {
@@ -323,7 +334,13 @@ export function createTriggerRunner(options: TriggerRunnerOptions): TriggerRunne
         if (inFlightSpawns.get(runId) === operation) inFlightSpawns.delete(runId);
       },
       () => {
-        if (inFlightSpawns.get(runId) === operation) inFlightSpawns.delete(runId);
+        if (inFlightSpawns.get(runId) !== operation) return;
+        inFlightSpawns.delete(runId);
+        try {
+          store.clearSpawnUncertain(runId);
+        } catch (cause) {
+          bb.log.warn(`could not clear spawn recovery state for ${runId}: ${errorMessage(cause)}`);
+        }
       },
     );
   }
@@ -349,17 +366,28 @@ export function createTriggerRunner(options: TriggerRunnerOptions): TriggerRunne
   ): Promise<StoredRun> {
     let spawnOperation = inFlightSpawns.get(current.id);
     if (spawnOperation === undefined) {
+      if (current.spawnUncertain) {
+        throw new Error(
+          `The outcome of the original spawn for ${current.taskKey} is still uncertain. Wait for the original thread or retry after the provider settles.`,
+        );
+      }
       const spawnArgs = await buildSpawnArgs(bb, current, launch, operationTimeoutMs);
       store.markSpawnAttempted(current.id, claim);
       current.spawnAttempted = true;
       spawnOperation = bb.sdk.threads.spawn(spawnArgs);
       trackSpawn(current.id, spawnOperation);
     }
-    const thread = await withTimeout(
-      spawnOperation,
-      operationTimeoutMs,
-      `Spawning a thread for ${current.taskKey}`,
-    );
+    let thread: SpawnedThread;
+    try {
+      thread = await withTimeout(
+        spawnOperation,
+        operationTimeoutMs,
+        `Spawning a thread for ${current.taskKey}`,
+      );
+    } catch (cause) {
+      store.setSpawnUncertain(current.id, claim, cause instanceof OperationTimeoutError);
+      throw cause;
+    }
     return store.markRunStarted(current.id, thread.id, claim, now());
   }
 
