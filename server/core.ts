@@ -31,6 +31,7 @@ import {
 } from "../shared/model";
 import {
   createTriggerId,
+  promptDraftsEqual,
   reconcilePromptMentions,
   taskTitleFromPrompt,
 } from "../shared/prompt";
@@ -125,9 +126,9 @@ export interface MoveTaskArgs {
   status: TaskStatus;
 }
 
-export interface RenameTaskArgs {
+export interface EditTaskArgs {
   taskId: string;
-  title: string;
+  prompt: PromptDraft;
 }
 
 export interface SetTaskTypeArgs {
@@ -150,7 +151,7 @@ export interface ThinFactoryCore {
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
   runTask(input: RunTaskArgs): Promise<MutationResult>;
   moveTask(input: MoveTaskArgs): Promise<MutationResult>;
-  renameTask(input: RenameTaskArgs): Promise<TaskSummary>;
+  editTask(input: EditTaskArgs): Promise<TaskSummary>;
   setTaskType(input: SetTaskTypeArgs): Promise<TaskSummary>;
   unarchiveTask(input: UnarchiveTaskArgs): Promise<TaskSummary>;
   getBoard(input: BoardGetArgs): Promise<BoardData>;
@@ -641,23 +642,41 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       return { task: summarizeTask(updated, taskType), runs };
     });
 
-  const renameTask = (input: RenameTaskArgs) =>
+  const editTask = (input: EditTaskArgs) =>
     runExclusive(async (): Promise<TaskSummary> => {
-      const title = input.title.trim();
-      if (title === "") throw new Error("Task title cannot be empty.");
+      const text = input.prompt.text.trim();
+      const title = taskTitleFromPrompt(text);
+      if (title === null) throw new Error("Write a task prompt first.");
+      const prompt = {
+        text,
+        mentions: reconcilePromptMentions(text, input.prompt.mentions),
+      };
       const current = await tasks.getTask(input.taskId);
       if (current === null) throw new Error(`Task not found: ${input.taskId}`);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
-      if (current.title === title) {
+      const currentText = current.description.trim() || current.title;
+      const currentPrompt = {
+        text: currentText,
+        mentions: reconcilePromptMentions(
+          currentText,
+          store.getTaskPromptMentions(current.id),
+        ),
+      };
+      const taskFieldsChanged = current.title !== title || current.description.trim() !== text;
+      if (!taskFieldsChanged && promptDraftsEqual(currentPrompt, prompt)) {
         store.upsertTaskState(current, now());
         return summarizeTask(current, taskType);
       }
 
-      const updated = await tasks.updateTask({
-        taskId: input.taskId,
-        title,
-        authorName: "Thin Factory",
-      });
+      const updated = taskFieldsChanged
+        ? await tasks.updateTask({
+            taskId: input.taskId,
+            title,
+            description: text,
+            authorName: "Thin Factory",
+          })
+        : current;
+      store.setTaskPromptMentions(updated.id, prompt.mentions);
       store.upsertTaskState(updated, now());
       bb.realtime.publish("board-changed", { projectId: updated.projectId });
       return summarizeTask(updated, taskType);
@@ -766,17 +785,27 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
                   ? archivedTaskIds.has(task.id)
                   : !archivedTaskIds.has(task.id),
               )
-              .map((task) => ({
-                id: task.id,
-                projectId: selectedProjectId,
-                key: task.key,
-                title: task.title,
-                status: task.status,
-                taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
-                createdAt: task.createdAt,
-                updatedAt: task.updatedAt,
-                runs: runsByTask.get(task.id) ?? [],
-              }));
+              .map((task) => {
+                const promptText = task.description.trim() || task.title;
+                return {
+                  id: task.id,
+                  projectId: selectedProjectId,
+                  key: task.key,
+                  title: task.title,
+                  prompt: {
+                    text: promptText,
+                    mentions: reconcilePromptMentions(
+                      promptText,
+                      store.getTaskPromptMentions(task.id),
+                    ),
+                  },
+                  status: task.status,
+                  taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+                  createdAt: task.createdAt,
+                  updatedAt: task.updatedAt,
+                  runs: runsByTask.get(task.id) ?? [],
+                };
+              });
       return { projects, selectedProjectId, tasks: boardTasks };
     });
 
@@ -844,7 +873,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     quickAdd,
     runTask,
     moveTask,
-    renameTask,
+    editTask,
     setTaskType,
     unarchiveTask,
     getBoard,

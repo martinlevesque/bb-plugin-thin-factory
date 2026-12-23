@@ -221,6 +221,7 @@ const boardRunSchema = z.object({
 
 const boardTaskSchema = taskSummarySchema.extend({
   projectId: z.string(),
+  prompt: promptDraftSchema,
   createdAt: z.string(),
   updatedAt: z.string(),
   runs: z.array(boardRunSchema),
@@ -324,11 +325,14 @@ export const rpcContract = defineRpcContract({
       runs: z.array(boardRunSchema),
     }),
   },
-  rename_task: {
+  edit_task: {
     input: z
       .object({
         taskId: z.string(),
-        title: z.string().trim().min(1, "Task title cannot be empty."),
+        prompt: promptDraftSchema.refine(
+          (draft) => draft.text.trim().length > 0,
+          "Write a task prompt first.",
+        ),
       })
       .strict(),
     output: z.object({ task: taskSummarySchema }),

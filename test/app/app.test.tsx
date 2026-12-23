@@ -10,6 +10,7 @@ import {
 } from "@get-bb/plugin-sdk/testing/app";
 import type { ExperimentalThreadState } from "@get-bb/plugin-sdk/app";
 import { configSchema, rpcContract } from "../../server/contract";
+import { taskTitleFromPrompt } from "../../shared/prompt";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_LIMIT_LABEL,
@@ -138,11 +139,11 @@ function makeRpc(overrides: Partial<TestRpc> = {}): TestRpc {
       },
       runs: [],
     }),
-    rename_task: (input) => ({
+    edit_task: (input) => ({
       task: {
         id: input.taskId,
         key: "TFT-1",
-        title: input.title,
+        title: input.prompt.text,
         status: "todo",
         taskType: "task",
       },
@@ -2132,36 +2133,47 @@ describe("Thin Factory page", () => {
       });
     });
 
-    describe("renaming a task", () => {
+    describe("editing a task", () => {
       let slot: RenderedSlot;
-      let renameCalls: Array<Record<string, unknown>>;
+      let editCalls: Array<Record<string, unknown>>;
       let boardTasks: BoardTask[];
-      let renameError: Error | null;
+      let editError: Error | null;
 
       beforeEach(async () => {
-        renameCalls = [];
-        renameError = null;
+        editCalls = [];
+        editError = null;
         boardTasks = [
           makeBoardTask({
             id: "t1",
             key: "TFT-1",
             title: "Fix checkout",
+            prompt: { text: "Fix checkout", mentions: [] },
             status: "todo",
           }),
         ];
         slot = mountBoard({
           config: makeConfig({ enabledStatuses: ["todo"] }),
           rpc: {
+            skills_list: () => ({
+              skills: [makeSkill("review-code", "project", "Review the code")],
+            }),
             board_get: () => ({
               projects: [makeBoardProject()],
               selectedProjectId: "proj_1",
               tasks: boardTasks,
             }),
-            rename_task: (input) => {
-              renameCalls.push(input as Record<string, unknown>);
-              if (renameError !== null) throw renameError;
+            edit_task: (input) => {
+              editCalls.push(input as Record<string, unknown>);
+              if (editError !== null) throw editError;
+              const text = input.prompt.text.trim();
               boardTasks = boardTasks.map((task) =>
-                task.id === input.taskId ? { ...task, title: input.title } : task,
+                task.id === input.taskId
+                  ? {
+                      ...task,
+                      title: taskTitleFromPrompt(text)!,
+                      prompt: { ...input.prompt, text },
+                    }
+                  : task,
               );
               const task = boardTasks.find((entry) => entry.id === input.taskId)!;
               return {
@@ -2175,19 +2187,24 @@ describe("Thin Factory page", () => {
               };
             },
           },
+          sdk: {
+            threads: {
+              list: async () => [makeThreadListItem("thr_context", "Context thread")],
+            },
+          },
         });
         await slot.findByText("Fix checkout");
       });
 
       const openEditor = async () => {
-        fireEvent.click(slot.getByRole("button", { name: "Rename task TFT-1" }));
+        fireEvent.click(slot.getByRole("button", { name: "Edit task TFT-1" }));
         return (await slot.findByRole("textbox", {
-          name: "Task title for TFT-1",
+          name: "Task prompt for TFT-1",
         })) as HTMLTextAreaElement;
       };
 
-      it("shows an icon-only rename action", () => {
-        const button = slot.getByRole("button", { name: "Rename task TFT-1" });
+      it("shows an icon-only edit action", () => {
+        const button = slot.getByRole("button", { name: "Edit task TFT-1" });
         expect(button.textContent).toBe("");
         expect(button.querySelector("svg")).not.toBeNull();
       });
@@ -2199,11 +2216,11 @@ describe("Thin Factory page", () => {
           input = await openEditor();
         });
 
-        it("opens a rename dialog", () => {
-          expect(slot.getByRole("dialog", { name: "Rename task TFT-1" })).toBeTruthy();
+        it("opens an edit dialog", () => {
+          expect(slot.getByRole("dialog", { name: "Edit task TFT-1" })).toBeTruthy();
         });
 
-        it("prefills the current title", () => {
+        it("prefills the current prompt", () => {
           expect(input.value).toBe("Fix checkout");
         });
 
@@ -2218,17 +2235,47 @@ describe("Thin Factory page", () => {
         });
       });
 
-      describe("when saving a changed title with Enter", () => {
+      describe("when inserting a newline", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+        });
+
+        it.each([
+          { label: "Enter", shiftKey: false },
+          { label: "Shift+Enter", shiftKey: true },
+        ])("allows $label without saving", ({ shiftKey }) => {
+          const event = new KeyboardEvent("keydown", {
+            key: "Enter",
+            shiftKey,
+            bubbles: true,
+            cancelable: true,
+          });
+
+          fireEvent(input, event);
+
+          expect(event.defaultPrevented).toBe(false);
+          expect(editCalls).toHaveLength(0);
+        });
+      });
+
+      describe("when saving a changed multiline prompt", () => {
         beforeEach(async () => {
           const input = await openEditor();
-          fireEvent.change(input, { target: { value: "  Fix checkout redirect  " } });
-          fireEvent.keyDown(input, { key: "Enter" });
-          await waitFor(() => expect(renameCalls).toHaveLength(1));
+          fireEvent.change(input, {
+            target: { value: "  Fix checkout redirect\nMore details  " },
+          });
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await waitFor(() => expect(editCalls).toHaveLength(1));
           await slot.findByText("Fix checkout redirect");
         });
 
-        it("sends the trimmed title", () => {
-          expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+        it("sends the trimmed prompt draft", () => {
+          expect(editCalls[0]).toEqual({
+            taskId: "t1",
+            prompt: { text: "Fix checkout redirect\nMore details", mentions: [] },
+          });
         });
 
         it("shows the refreshed title", () => {
@@ -2236,37 +2283,40 @@ describe("Thin Factory page", () => {
         });
 
         it("closes the editor", () => {
-          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+          expect(slot.queryByRole("textbox", { name: "Task prompt for TFT-1" })).toBeNull();
         });
 
-        it("announces the rename", () => {
-          expect(slot.getByText("Renamed TFT-1")).toBeTruthy();
+        it("announces the update", () => {
+          expect(slot.getByText("Updated TFT-1")).toBeTruthy();
         });
       });
 
-      it("saves a changed title with the Save button", async () => {
+      it("saves a changed prompt with the Save button", async () => {
         const input = await openEditor();
         fireEvent.change(input, { target: { value: "Fix checkout redirect" } });
         fireEvent.click(slot.getByRole("button", { name: "Save" }));
-        await waitFor(() => expect(renameCalls).toHaveLength(1));
-        expect(renameCalls[0]).toEqual({ taskId: "t1", title: "Fix checkout redirect" });
+        await waitFor(() => expect(editCalls).toHaveLength(1));
+        expect(editCalls[0]).toEqual({
+          taskId: "t1",
+          prompt: { text: "Fix checkout redirect", mentions: [] },
+        });
       });
 
-      describe("when saving the unchanged title", () => {
+      describe("when saving the unchanged prompt", () => {
         beforeEach(async () => {
           await openEditor();
           fireEvent.click(slot.getByRole("button", { name: "Save" }));
           await waitFor(() =>
-            expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull(),
+            expect(slot.queryByRole("textbox", { name: "Task prompt for TFT-1" })).toBeNull(),
           );
         });
 
-        it("does not call the rename RPC", () => {
-          expect(renameCalls).toHaveLength(0);
+        it("does not call the edit RPC", () => {
+          expect(editCalls).toHaveLength(0);
         });
       });
 
-      describe("with a blank title", () => {
+      describe("with a blank prompt", () => {
         let input: HTMLTextAreaElement;
 
         beforeEach(async () => {
@@ -2282,7 +2332,7 @@ describe("Thin Factory page", () => {
 
         it("does not submit with Enter", () => {
           fireEvent.keyDown(input, { key: "Enter" });
-          expect(renameCalls).toHaveLength(0);
+          expect(editCalls).toHaveLength(0);
         });
       });
 
@@ -2295,11 +2345,11 @@ describe("Thin Factory page", () => {
 
         it("restores the title view", () => {
           expect(slot.getByText("Fix checkout")).toBeTruthy();
-          expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
+          expect(slot.queryByRole("textbox", { name: "Task prompt for TFT-1" })).toBeNull();
         });
 
-        it("does not rename the task", () => {
-          expect(renameCalls).toHaveLength(0);
+        it("does not edit the task", () => {
+          expect(editCalls).toHaveLength(0);
         });
       });
 
@@ -2307,24 +2357,134 @@ describe("Thin Factory page", () => {
         const input = await openEditor();
         fireEvent.change(input, { target: { value: "Discard this draft" } });
         fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
-        expect(slot.queryByRole("textbox", { name: "Task title for TFT-1" })).toBeNull();
-        expect(renameCalls).toHaveLength(0);
+        expect(slot.queryByRole("textbox", { name: "Task prompt for TFT-1" })).toBeNull();
+        expect(editCalls).toHaveLength(0);
       });
 
-      describe("when renaming fails", () => {
+      describe("skill mentions", () => {
         let input: HTMLTextAreaElement;
 
         beforeEach(async () => {
-          renameError = new Error("Rename failed");
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "Check /rev" } });
+          const option = await slot.findByRole("option", { name: /\/review-code/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove skill review-code" });
+        });
+
+        it("inserts the skill token", () => {
+          expect(input.value).toBe("Check /review-code ");
+        });
+
+        it("shows a removable mention chip", () => {
+          expect(slot.getByRole("button", { name: "Remove skill review-code" })).toBeTruthy();
+        });
+
+        it("submits the structured skill resource", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await waitFor(() => expect(editCalls).toHaveLength(1));
+
+          expect(editCalls[0]).toMatchObject({
+            prompt: {
+              text: "Check /review-code",
+              mentions: [
+                {
+                  start: 6,
+                  end: 6 + "/review-code".length,
+                  resource: {
+                    kind: "command",
+                    source: "skill",
+                    trigger: "/",
+                    name: "review-code",
+                    origin: "project",
+                    label: "review-code",
+                    argumentHint: null,
+                  },
+                },
+              ],
+            },
+          });
+        });
+      });
+
+      describe("thread mentions", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          input = await openEditor();
+          fireEvent.change(input, { target: { value: "Check @con" } });
+          const option = await slot.findByRole("option", { name: /@Context thread/ });
+          fireEvent.pointerDown(option);
+          await slot.findByRole("button", { name: "Remove thread Context thread" });
+        });
+
+        it("inserts the serialized thread token", () => {
+          expect(input.value).toBe("Check @thread:thr_context ");
+        });
+
+        it("displays the thread label inline", () => {
+          const inline = slot.getByText("@Context thread", {
+            selector: "[data-inline-thread-mention]",
+          });
+          expect(inline.getAttribute("data-inline-thread-mention")).toBe("thr_context");
+          expect(input.value).toBe("Check @thread:thr_context ");
+        });
+
+        it("removes the mention with its chip", () => {
+          fireEvent.click(slot.getByRole("button", { name: "Remove thread Context thread" }));
+          expect(slot.queryByRole("button", { name: "Remove thread Context thread" })).toBeNull();
+          expect(input.value).toBe("Check  ");
+        });
+
+        it("submits the structured thread resource", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Save" }));
+          await waitFor(() => expect(editCalls).toHaveLength(1));
+
+          expect(editCalls[0]).toMatchObject({
+            prompt: {
+              text: "Check @thread:thr_context",
+              mentions: [
+                {
+                  start: 6,
+                  end: 6 + "@thread:thr_context".length,
+                  resource: {
+                    kind: "thread",
+                    threadId: "thr_context",
+                    projectId: "proj_1",
+                    label: "Context thread",
+                  },
+                },
+              ],
+            },
+          });
+        });
+      });
+
+      it("uses Enter to select a mention without saving the task", async () => {
+        const input = await openEditor();
+        fireEvent.change(input, { target: { value: "Check @con" } });
+        await slot.findByRole("listbox", { name: "Thread suggestions" });
+
+        fireEvent.keyDown(input, { key: "Enter" });
+
+        expect(input.value).toBe("Check @thread:thr_context ");
+        expect(editCalls).toHaveLength(0);
+      });
+
+      describe("when editing fails", () => {
+        let input: HTMLTextAreaElement;
+
+        beforeEach(async () => {
+          editError = new Error("Edit failed");
           input = await openEditor();
           fireEvent.change(input, { target: { value: "Keep this draft" } });
           fireEvent.click(slot.getByRole("button", { name: "Save" }));
-          await slot.findByText("Rename failed");
+          await slot.findByText("Edit failed");
           await waitFor(() => expect(input.disabled).toBe(false));
         });
 
         it("shows the error", () => {
-          expect(slot.getByText("Rename failed")).toBeTruthy();
+          expect(slot.getByText("Edit failed")).toBeTruthy();
         });
 
         it("keeps the draft open", () => {
@@ -2410,7 +2570,7 @@ describe("Thin Factory page", () => {
           const card = slot.getByText("Archived work").closest("article") as HTMLElement;
 
           expect(card.draggable).toBe(false);
-          expect(slot.queryByRole("button", { name: "Rename task TFT-9" })).toBeNull();
+          expect(slot.queryByRole("button", { name: "Edit task TFT-9" })).toBeNull();
           expect(slot.queryByRole("combobox", { name: "Status for TFT-9" })).toBeNull();
           expect(slot.queryByRole("combobox", { name: "Task type for TFT-9" })).toBeNull();
           expect(within(card).getByRole("img", { name: "Task task type" })).toBeTruthy();

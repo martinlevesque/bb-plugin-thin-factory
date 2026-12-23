@@ -16,7 +16,11 @@ import {
   type ThinFactoryConfig,
   type TriggerEnvironment,
 } from "../shared/model";
-import { reconcilePromptMentions, taskTitleFromPrompt } from "../shared/prompt";
+import {
+  promptDraftsEqual,
+  reconcilePromptMentions,
+  taskTitleFromPrompt,
+} from "../shared/prompt";
 import { errorMessage } from "../shared/util";
 import { STATUS_LABELS, TASK_TYPE_LABELS } from "./labels";
 
@@ -266,19 +270,20 @@ export function useBoardState(contextProjectId: string | null) {
     [refreshBoard, rpc],
   );
 
-  const renameTask = useCallback(
-    async (task: BoardTask, title: string): Promise<boolean> => {
+  const editTask = useCallback(
+    async (task: BoardTask, input: PromptDraft): Promise<boolean> => {
       setActionError(null);
       setNotice(null);
-      const nextTitle = title.trim();
-      if (nextTitle === "") {
-        setActionError("Task title cannot be empty.");
+      const text = input.text.trim();
+      if (taskTitleFromPrompt(text) === null) {
+        setActionError("Write a task prompt first.");
         return false;
       }
-      if (nextTitle === task.title) return true;
+      const prompt = { text, mentions: reconcilePromptMentions(text, input.mentions) };
+      if (promptDraftsEqual(prompt, task.prompt)) return true;
       try {
-        const result = await rpc.call("rename_task", { taskId: task.id, title: nextTitle });
-        setNotice(`Renamed ${result.task.key}`);
+        const result = await rpc.call("edit_task", { taskId: task.id, prompt });
+        setNotice(`Updated ${result.task.key}`);
         await refreshBoard(selectedProjectRef.current);
         return true;
       } catch (cause) {
@@ -347,7 +352,7 @@ export function useBoardState(contextProjectId: string | null) {
     createTask,
     runTask,
     moveTask,
-    renameTask,
+    editTask,
     setTaskType,
     unarchiveTask,
   };

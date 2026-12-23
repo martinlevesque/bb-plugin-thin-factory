@@ -32,7 +32,7 @@ type ReconcileResult = Awaited<ReturnType<Core["reconcile"]>>;
 type QuickAddResult = Awaited<ReturnType<Core["quickAdd"]>>;
 type RunTaskResult = Awaited<ReturnType<Core["runTask"]>>;
 type MoveTaskResult = Awaited<ReturnType<Core["moveTask"]>>;
-type RenameTaskResult = Awaited<ReturnType<Core["renameTask"]>>;
+type EditTaskResult = Awaited<ReturnType<Core["editTask"]>>;
 type SetTaskTypeResult = Awaited<ReturnType<Core["setTaskType"]>>;
 type BoardResult = Awaited<ReturnType<Core["getBoard"]>>;
 
@@ -220,6 +220,7 @@ function updateFakeTask(state: TasksTestState, input: Record<string, unknown>) {
   const updated: TasksTask = {
     ...existing,
     ...(input.title === undefined ? {} : { title: String(input.title) }),
+    ...(input.description === undefined ? {} : { description: String(input.description) }),
     ...(input.status === undefined ? {} : { status: input.status as TaskStatus }),
     updatedAt: "2026-01-02T00:00:00.000Z",
   };
@@ -3148,19 +3149,19 @@ describe("moveTask", () => {
   });
 });
 
-describe("renameTask", () => {
+describe("editTask", () => {
   let ctx: CoreTestContext;
 
   beforeEach(async () => {
     ctx = await setup({
       config: makeConfig({
-        triggers: { todo: [makeTrigger({ id: "s_todo" })] },
+        triggers: { todo: [makeTrigger({ id: "s_todo", firstEntryOnly: false })] },
       }),
       tasks: [
         makeTask({
           id: "t1",
           title: "Before",
-          description: "Keep these details",
+          description: "Before\nKeep these details",
           status: "todo",
         }),
       ],
@@ -3168,23 +3169,31 @@ describe("renameTask", () => {
     await ctx.core.reconcile();
   });
 
-  describe("when renaming an existing task", () => {
-    let renamed: RenameTaskResult;
-    let signalsBeforeRename: number;
+  describe("when editing an existing task", () => {
+    let edited: EditTaskResult;
+    let signalsBeforeEdit: number;
 
     beforeEach(async () => {
-      signalsBeforeRename = ctx.host.harness.inspection.realtimeSignals.length;
-      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  After  " });
+      signalsBeforeEdit = ctx.host.harness.inspection.realtimeSignals.length;
+      edited = await ctx.core.editTask({
+        taskId: "t1",
+        prompt: { text: "  After\nKeep these details  ", mentions: [] },
+      });
     });
 
-    it("updates only the title through Tasks", () => {
+    it("updates the derived title and full description through Tasks", () => {
       expect(ctx.updateInputs).toEqual([
-        { taskId: "t1", title: "After", authorName: "Thin Factory" },
+        {
+          taskId: "t1",
+          title: "After",
+          description: "After\nKeep these details",
+          authorName: "Thin Factory",
+        },
       ]);
     });
 
     it("returns the updated task summary", () => {
-      expect(renamed).toEqual({
+      expect(edited).toEqual({
         id: "t1",
         key: "TFT-1",
         title: "After",
@@ -3193,12 +3202,8 @@ describe("renameTask", () => {
       });
     });
 
-    it("preserves the description and status", () => {
-      expect(ctx.tasks.find((task) => task.id === "t1")).toMatchObject({
-        title: "After",
-        description: "Keep these details",
-        status: "todo",
-      });
+    it("preserves the task status", () => {
+      expect(ctx.tasks.find((task) => task.id === "t1")?.status).toBe("todo");
     });
 
     it("does not start status triggers", () => {
@@ -3206,7 +3211,7 @@ describe("renameTask", () => {
     });
 
     it("publishes a board update", () => {
-      const signals = ctx.host.harness.inspection.realtimeSignals.slice(signalsBeforeRename);
+      const signals = ctx.host.harness.inspection.realtimeSignals.slice(signalsBeforeEdit);
       expect(signals).toContainEqual({
         channel: "board-changed",
         payload: { projectId: "tp_1" },
@@ -3231,7 +3236,7 @@ describe("renameTask", () => {
   });
 
   describe("when the task has a stored type", () => {
-    let renamed: RenameTaskResult;
+    let edited: EditTaskResult;
 
     beforeEach(async () => {
       const created = await ctx.core.quickAdd({
@@ -3241,23 +3246,29 @@ describe("renameTask", () => {
         taskType: "bug",
         triggerIds: [],
       });
-      renamed = await ctx.core.renameTask({ taskId: created.task.id, title: "Crash on logout" });
+      edited = await ctx.core.editTask({
+        taskId: created.task.id,
+        prompt: { text: "Crash on logout", mentions: [] },
+      });
     });
 
     it("preserves the task type", () => {
-      expect(renamed.taskType).toBe("bug");
+      expect(edited.taskType).toBe("bug");
     });
   });
 
-  describe("when the trimmed title is unchanged", () => {
-    let renamed: RenameTaskResult;
+  describe("when the trimmed prompt is unchanged", () => {
+    let edited: EditTaskResult;
 
     beforeEach(async () => {
-      renamed = await ctx.core.renameTask({ taskId: "t1", title: "  Before  " });
+      edited = await ctx.core.editTask({
+        taskId: "t1",
+        prompt: { text: "  Before\nKeep these details  ", mentions: [] },
+      });
     });
 
     it("returns the current task", () => {
-      expect(renamed.title).toBe("Before");
+      expect(edited.title).toBe("Before");
     });
 
     it("does not update the task", () => {
@@ -3265,15 +3276,17 @@ describe("renameTask", () => {
     });
   });
 
-  describe("with a blank title", () => {
+  describe("with a blank prompt", () => {
     let error: Error | null;
 
     beforeEach(async () => {
-      error = await captureError(ctx.core.renameTask({ taskId: "t1", title: "   " }));
+      error = await captureError(
+        ctx.core.editTask({ taskId: "t1", prompt: { text: "   ", mentions: [] } }),
+      );
     });
 
-    it("rejects the rename", () => {
-      expect(error?.message).toBe("Task title cannot be empty.");
+    it("rejects the edit", () => {
+      expect(error?.message).toBe("Write a task prompt first.");
     });
 
     it("does not update the task", () => {
@@ -3282,9 +3295,68 @@ describe("renameTask", () => {
   });
 
   it("rejects an unknown task", async () => {
-    await expect(ctx.core.renameTask({ taskId: "missing", title: "After" })).rejects.toThrow(
-      "Task not found",
-    );
+    await expect(
+      ctx.core.editTask({ taskId: "missing", prompt: { text: "After", mentions: [] } }),
+    ).rejects.toThrow("Task not found");
+  });
+
+  describe("prompt mentions", () => {
+    let prompt: PromptDraft;
+
+    beforeEach(async () => {
+      prompt = makeMentionedQuickAddPrompt();
+      await ctx.core.editTask({ taskId: "t1", prompt });
+    });
+
+    it("returns the edited prompt and metadata on the board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+
+      expect(board.tasks[0]?.prompt).toEqual(prompt);
+    });
+
+    it("uses the edited description and mentions in later runs", async () => {
+      await ctx.core.moveTask({ taskId: "t1", status: "backlog" });
+      await ctx.core.moveTask({ taskId: "t1", status: "todo" });
+
+      expect(ctx.spawnCalls).toHaveLength(1);
+      const input = ctx.spawnCalls[0]!.input as Array<{
+        text: string;
+        mentions: Array<{ start: number; end: number; resource: Record<string, unknown> }>;
+      }>;
+      const body = input[0]!;
+      const skill = body.mentions.find((mention) => mention.resource.name === "review")!;
+      const thread = body.mentions.find((mention) => mention.resource.kind === "thread")!;
+      expect(body.text).toContain(prompt.text);
+      expect(body.text.slice(skill.start, skill.end)).toBe("/review");
+      expect(body.text.slice(thread.start, thread.end)).toBe("@thread:thr_source");
+    });
+  });
+
+  describe("when only mention metadata changes", () => {
+    let prompt: PromptDraft;
+
+    beforeEach(async () => {
+      prompt = makeMentionedQuickAddPrompt();
+      ctx.editTask("t1", { title: "Fix checkout", description: prompt.text });
+      await ctx.core.editTask({ taskId: "t1", prompt });
+    });
+
+    it("does not rewrite unchanged Tasks fields", () => {
+      expect(ctx.updateInputs).toHaveLength(0);
+    });
+
+    it("stores the metadata for the board", async () => {
+      const board = await ctx.core.getBoard({ projectId: "proj_1" });
+      expect(board.tasks[0]?.prompt).toEqual(prompt);
+    });
+  });
+
+  it("uses the title as the editor prompt when the description is empty", async () => {
+    ctx.editTask("t1", { description: "" });
+
+    const board = await ctx.core.getBoard({ projectId: "proj_1" });
+
+    expect(board.tasks[0]?.prompt).toEqual({ text: "Before", mentions: [] });
   });
 });
 

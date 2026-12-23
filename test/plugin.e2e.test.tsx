@@ -64,7 +64,7 @@ describe("thin-factory plugin", () => {
           "quick_add",
           "run_task",
           "move_task",
-          "rename_task",
+          "edit_task",
           "set_task_type",
           "unarchive_task",
         ]),

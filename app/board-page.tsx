@@ -58,7 +58,7 @@ export function ThinFactoryPage() {
         showArchived={state.showArchived}
         defaultsReady={state.defaultsReady}
         onMoveTask={state.moveTask}
-        onRenameTask={state.renameTask}
+        onEditTask={state.editTask}
         onSetTaskType={state.setTaskType}
         onRunTask={state.runTask}
         onUnarchiveTask={state.unarchiveTask}
