@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { configSchema } from "./contract";
 import { createTriggerRunner } from "./spawn";
@@ -40,7 +41,15 @@ import {
   taskTitleFromPrompt,
 } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
-import { openStore, toBoardRun, type StoredRun, type TaskStore } from "./store";
+import {
+  openStore,
+  toBoardRun,
+  type StoredRun,
+  type TaskStateInput,
+  type TaskStateRow,
+  type TaskStateSyncResult,
+  type TaskStore,
+} from "./store";
 import {
   allocateTasksProjectPrefix,
   createTasksClient,
@@ -51,6 +60,7 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ARCHIVE_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const BOARD_RUNS_PER_TASK_LIMIT = 20;
 const MIME_PATTERN = /^(application|audio|font|image|message|model|multipart|text|video)\/[!#$&^_.+\-A-Za-z0-9]+$/;
 
 interface StagedAttachment {
@@ -200,6 +210,13 @@ export interface ReconcileResult {
   runs: BoardRun[];
 }
 
+interface ReconcileTaskChanges {
+  transitions: number;
+  runs: BoardRun[];
+  statusSince?: Map<string, number>;
+  archivedTaskIds?: Set<string>;
+}
+
 export interface ThinFactoryCore {
   reconcile(): Promise<ReconcileResult>;
   quickAdd(input: QuickAddArgs): Promise<MutationResult>;
@@ -309,6 +326,84 @@ function duplicateTrackerMessage(trackers: readonly TasksProject[]): string {
   return multipleLinkedTasksProjectsMessage(trackers.map(trackerDisplayName));
 }
 
+function buildBoardProjects(
+  bbProjectList: readonly BbProjectSummary[],
+  projectList: readonly TasksProject[],
+): BoardProject[] {
+  const trackersByBbProject = groupTrackersByBbProject(projectList);
+  return bbProjectList.map((bbProject) => {
+    const linkedTrackers = trackersByBbProject.get(bbProject.id) ?? [];
+    const tracker = linkedTrackers.length === 1 ? linkedTrackers[0] : null;
+    return {
+      id: bbProject.id,
+      name: bbProject.name,
+      prefix: tracker?.prefix ?? null,
+      tasksProjectId: tracker?.id ?? null,
+      conflictingTasksProjects:
+        linkedTrackers.length > 1 ? linkedTrackers.map(trackerDisplayName) : [],
+    };
+  });
+}
+
+async function selectBoardProjectId(args: {
+  input: BoardGetArgs;
+  projects: readonly BoardProject[];
+  readLastUsedProjectId: () => Promise<string | null>;
+  rememberUsedProject: (projectId: string) => Promise<void>;
+}): Promise<string | null> {
+  if (args.input.projectId !== null) {
+    if (!args.projects.some((project) => project.id === args.input.projectId)) {
+      throw new Error(`Project not found: ${args.input.projectId}`);
+    }
+    await args.rememberUsedProject(args.input.projectId);
+    return args.input.projectId;
+  }
+  const lastUsed = await args.readLastUsedProjectId();
+  if (lastUsed !== null && args.projects.some((project) => project.id === lastUsed)) {
+    return lastUsed;
+  }
+  const preferred = args.input.preferredBbProjectId ?? null;
+  if (preferred !== null && args.projects.some((project) => project.id === preferred)) {
+    return preferred;
+  }
+  return args.projects[0]?.id ?? null;
+}
+
+function groupRunsByTask(runs: readonly BoardRun[]): Map<string, BoardRun[]> {
+  const runsByTask = new Map<string, BoardRun[]>();
+  for (const run of runs) {
+    const existing = runsByTask.get(run.taskId);
+    if (existing === undefined) runsByTask.set(run.taskId, [run]);
+    else existing.push(run);
+  }
+  return runsByTask;
+}
+
+function toBoardTask(args: {
+  task: TasksTask;
+  projectId: string;
+  taskType: TaskType;
+  mentions: readonly PromptMention[];
+  runs: BoardRun[];
+}): BoardTask {
+  const promptText = args.task.description.trim() || args.task.title;
+  return {
+    id: args.task.id,
+    projectId: args.projectId,
+    key: args.task.key,
+    title: args.task.title,
+    prompt: {
+      text: promptText,
+      mentions: reconcilePromptMentions(promptText, args.mentions),
+    },
+    status: args.task.status,
+    taskType: args.taskType,
+    createdAt: args.task.createdAt,
+    updatedAt: args.task.updatedAt,
+    runs: args.runs,
+  };
+}
+
 function linkedBbProjectForTask(
   task: TasksTask,
   projectList: readonly TasksProject[],
@@ -388,21 +483,16 @@ function queueTriggerRuns(args: {
   });
 }
 
-interface TaskStateInput {
-  id: string;
-  projectId: string;
-  status: TaskStatus;
-}
-
 function seedInitialTaskStates(args: {
   store: TaskStore;
+  previousStates: ReadonlyMap<string, TaskStateRow>;
   stateRows: readonly TaskStateInput[];
   taskList: readonly TasksTask[];
   signature: string;
   timestamp: number;
 }): void {
   args.store.inTransaction(() => {
-    args.store.replaceTaskStates(args.stateRows, args.timestamp);
+    args.store.syncTaskStates(args.stateRows, args.previousStates, args.timestamp);
     for (const task of args.taskList) {
       args.store.recordStatusEntry(task.id, task.status, args.timestamp);
     }
@@ -411,70 +501,125 @@ function seedInitialTaskStates(args: {
   });
 }
 
+function syncReconciledTaskStates(args: {
+  store: TaskStore;
+  taskList: readonly TasksTask[];
+  previousStates: ReadonlyMap<string, TaskStateRow>;
+  timestamp: number;
+}): TaskStateSyncResult {
+  return args.store.syncTaskStates(
+    args.taskList.map((task) => ({
+      id: task.id,
+      projectId: task.projectId,
+      status: task.status,
+    })),
+    args.previousStates,
+    args.timestamp,
+  );
+}
+
+function queueTransitionRuns(args: {
+  store: TaskStore;
+  task: TasksTask;
+  taskType: TaskType;
+  statusEntryId: string;
+  config: ThinFactoryConfig;
+  projectList: readonly TasksProject[];
+  trackersByBbProject: ReadonlyMap<string, TasksProject[]>;
+  archivedTaskIds: ReadonlySet<string>;
+  timestamp: number;
+}): StoredRun[] {
+  const firstEntry = args.store.recordStatusEntry(
+    args.task.id,
+    args.task.status,
+    args.timestamp,
+  );
+  const triggers = automaticTransitionTriggers({
+    config: args.config,
+    status: args.task.status,
+    taskType: args.taskType,
+    archived: args.archivedTaskIds.has(args.task.id),
+    firstEntry,
+  });
+  if (triggers.length === 0) return [];
+  const linkedBbProjectId = linkedBbProjectForTask(
+    args.task,
+    args.projectList,
+    args.trackersByBbProject,
+  );
+  if (linkedBbProjectId === null) return [];
+  return queueTriggerRuns({
+    store: args.store,
+    bbProjectId: linkedBbProjectId,
+    task: args.task,
+    taskMentions: args.store.getTaskPromptMentions(args.task.id),
+    triggers,
+    defaults: args.config.defaults,
+    statusEntryId: args.statusEntryId,
+    now: args.timestamp,
+  });
+}
+
 function queueReconcileRuns(args: {
   store: TaskStore;
+  taskList: readonly TasksTask[];
+  previousStates: ReadonlyMap<string, TaskStateRow>;
   transitions: readonly TasksTask[];
-  stateRows: readonly TaskStateInput[];
   config: ThinFactoryConfig;
   projectList: readonly TasksProject[];
   trackersByBbProject: ReadonlyMap<string, TasksProject[]>;
   archivedTaskIds: ReadonlySet<string>;
   taskTypes: ReadonlyMap<string, TaskType>;
+  signature: string;
   timestamp: number;
-}): StoredRun[] {
+}): { pendingRuns: StoredRun[]; statusSince: Map<string, number> } {
   return args.store.inTransaction(() => {
-    const statusEntryIds = args.store.replaceTaskStates(args.stateRows, args.timestamp);
-    const pendingRuns: StoredRun[] = [];
-    for (const task of args.transitions) {
-      const firstEntry = args.store.recordStatusEntry(task.id, task.status, args.timestamp);
-      const taskType = args.taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE;
-      const triggers = automaticTransitionTriggers({
-        config: args.config,
-        status: task.status,
-        taskType,
-        archived: args.archivedTaskIds.has(task.id),
-        firstEntry,
-      });
-      if (triggers.length === 0) continue;
-      const linkedBbProjectId = linkedBbProjectForTask(
-        task,
-        args.projectList,
-        args.trackersByBbProject,
-      );
-      if (linkedBbProjectId === null) continue;
-      const statusEntryId = statusEntryIds.get(task.id);
+    const syncResult = syncReconciledTaskStates({
+      store: args.store,
+      taskList: args.taskList,
+      previousStates: args.previousStates,
+      timestamp: args.timestamp,
+    });
+    const pendingRuns = args.transitions.flatMap((task) => {
+      const statusEntryId = syncResult.entryIds.get(task.id);
       if (statusEntryId === undefined) throw new Error(`Missing status entry for ${task.key}.`);
-      pendingRuns.push(
-        ...queueTriggerRuns({
-          store: args.store,
-          bbProjectId: linkedBbProjectId,
-          task,
-          taskMentions: args.store.getTaskPromptMentions(task.id),
-          triggers,
-          defaults: args.config.defaults,
-          statusEntryId,
-          now: args.timestamp,
-        }),
-      );
-    }
-    return pendingRuns;
+      return queueTransitionRuns({
+        store: args.store,
+        task,
+        taskType: args.taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+        statusEntryId,
+        config: args.config,
+        projectList: args.projectList,
+        trackersByBbProject: args.trackersByBbProject,
+        archivedTaskIds: args.archivedTaskIds,
+        timestamp: args.timestamp,
+      });
+    });
+    args.store.setSignature(args.signature);
+    return { pendingRuns, statusSince: syncResult.statusSince };
   });
+}
+
+function shouldCheckAutoArchive(
+  config: ThinFactoryConfig,
+  timestamp: number,
+  lastCheck: number | null,
+): boolean {
+  if (config.autoArchiveDays <= 0) return false;
+  if (lastCheck !== null && timestamp - lastCheck < ARCHIVE_CHECK_INTERVAL_MS) return false;
+  return true;
 }
 
 function archiveExpiredTasks(args: {
   store: TaskStore;
   config: ThinFactoryConfig;
   taskList: readonly TasksTask[];
-  currentStates: ReadonlyMap<string, { statusSince: number }>;
+  currentStates: ReadonlyMap<string, number>;
   archivedTaskIds: Set<string>;
   timestamp: number;
-  lastCheck: number | null;
-}): { changed: boolean; checkedAt: number | null } {
-  const { config, timestamp, lastCheck } = args;
-  if (config.autoArchiveDays <= 0) return { changed: false, checkedAt: lastCheck };
-  if (lastCheck !== null && timestamp - lastCheck < ARCHIVE_CHECK_INTERVAL_MS) {
-    return { changed: false, checkedAt: lastCheck };
-  }
+}): boolean {
+  const { config, timestamp } = args;
+  if (config.autoArchiveDays <= 0) return false;
   let changed = false;
   const archiveAfterMs = config.autoArchiveDays * DAY_MS;
   for (const task of args.taskList) {
@@ -484,14 +629,14 @@ function archiveExpiredTasks(args: {
     ) {
       continue;
     }
-    const statusSince = args.currentStates.get(task.id)?.statusSince ?? timestamp;
+    const statusSince = args.currentStates.get(task.id) ?? timestamp;
     if (timestamp - statusSince < archiveAfterMs) continue;
     if (args.store.archiveTask(task.id, timestamp)) {
       args.archivedTaskIds.add(task.id);
       changed = true;
     }
   }
-  return { changed, checkedAt: timestamp };
+  return changed;
 }
 
 function createManualTrigger(input: RunTaskArgs, taskType: TaskType): Trigger {
@@ -646,6 +791,11 @@ function stripLegacyThreadMode(stored: unknown): unknown {
   return { ...record, defaults: cleanDefaults };
 }
 
+function parseStoredConfig(stored: unknown): ThinFactoryConfig | null {
+  const parsed = configSchema.safeParse(stripLegacyThreadMode(stored));
+  return parsed.success ? parsed.data : null;
+}
+
 export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFactoryCore {
   const pollMs = options.pollMs ?? 5000;
   const now = options.now ?? (() => Date.now());
@@ -675,13 +825,12 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   async function readConfig(): Promise<ThinFactoryConfig> {
     const stored = await bb.storage.kv.get<unknown>("config");
     if (stored === undefined) return defaultConfig();
-    const normalized = stripLegacyThreadMode(stored);
-    const parsed = configSchema.safeParse(normalized);
-    if (!parsed.success) {
+    const parsed = parseStoredConfig(stored);
+    if (parsed === null) {
       bb.log.warn("stored Thin Factory config is invalid; using defaults");
       return defaultConfig();
     }
-    return parsed.data;
+    return parsed;
   }
 
   async function readLastUsedProjectId(): Promise<string | null> {
@@ -699,70 +848,135 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   async function saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig> {
     const parsed = configSchema.parse(config);
+    const stored = await bb.storage.kv.get<unknown>("config");
+    const current = stored === undefined ? null : parseStoredConfig(stored);
+    if (current !== null && isDeepStrictEqual(current, parsed)) return parsed;
     await bb.storage.kv.set("config", parsed);
     bb.realtime.publish("config-changed", { savedAt: now() });
     bb.realtime.publish("board-changed", { reason: "config" });
     return parsed;
   }
 
-  const reconcile = () =>
-    runExclusive(async (): Promise<ReconcileResult> => {
-      const projectList = await tasks.listProjects();
-      const trackersByBbProject = groupTrackersByBbProject(projectList);
-      const taskList = await tasks.listAllTasks();
-      const config = await readConfig();
-      const seeded = store.isSeeded();
-      const previousStates = store.loadTaskStates();
-      const archivedTaskIds = store.listArchivedTaskIds();
-      const previousSignature = store.getSignature();
-      const timestamp = now();
-      const signature = tasksSignature(taskList);
-      const stateRows = taskList.map((task) => ({
+  function seedReconcile(args: {
+    taskList: readonly TasksTask[];
+    signature: string;
+    timestamp: number;
+  }): ReconcileResult {
+    seedInitialTaskStates({
+      store,
+      previousStates: store.loadTaskStates(),
+      stateRows: args.taskList.map((task) => ({
         id: task.id,
         projectId: task.projectId,
         status: task.status,
-      }));
+      })),
+      taskList: args.taskList,
+      signature: args.signature,
+      timestamp: args.timestamp,
+    });
+    bb.realtime.publish("board-changed", { reason: "tasks" });
+    return { seeded: true, transitions: 0, runs: [] };
+  }
 
-      if (!seeded) {
-        seedInitialTaskStates({ store, stateRows, taskList, signature, timestamp });
-        bb.realtime.publish("board-changed", { reason: "tasks" });
-        return { seeded: true, transitions: 0, runs: [] };
+  function loadArchiveSnapshot(): {
+    statusSince: Map<string, number>;
+    archivedTaskIds: Set<string>;
+  } {
+    const statusSince = new Map<string, number>();
+    for (const [taskId, state] of store.loadTaskStates()) {
+      statusSince.set(taskId, state.statusSince);
+    }
+    return { statusSince, archivedTaskIds: store.listArchivedTaskIds() };
+  }
+
+  async function reconcileTaskChanges(args: {
+    taskList: readonly TasksTask[];
+    config: ThinFactoryConfig;
+    archiveDue: boolean;
+    signature: string;
+    timestamp: number;
+  }): Promise<ReconcileTaskChanges> {
+    const previousStates = store.loadTaskStates();
+    const transitions = args.taskList.filter((task) => {
+      const previous = previousStates.get(task.id);
+      return previous === undefined || previous.status !== task.status;
+    });
+    const archivedTaskIds =
+      transitions.length > 0 || args.archiveDue
+        ? store.listArchivedTaskIds()
+        : undefined;
+    const projectList = transitions.length === 0 ? [] : await tasks.listProjects();
+    const taskTypes =
+      transitions.length === 0
+        ? new Map<string, TaskType>()
+        : store.loadTaskTypes(transitions.map((task) => task.id));
+    const queued = queueReconcileRuns({
+      store,
+      taskList: args.taskList,
+      previousStates,
+      transitions,
+      config: args.config,
+      projectList,
+      trackersByBbProject: groupTrackersByBbProject(projectList),
+      archivedTaskIds: archivedTaskIds ?? new Set<string>(),
+      taskTypes,
+      signature: args.signature,
+      timestamp: args.timestamp,
+    });
+    return {
+      transitions: transitions.length,
+      runs: await executeRuns(queued.pendingRuns),
+      statusSince: queued.statusSince,
+      archivedTaskIds,
+    };
+  }
+
+  const reconcile = () =>
+    runExclusive(async (): Promise<ReconcileResult> => {
+      const taskList = await tasks.listAllTasks();
+      const previousSignature = store.getSignature();
+      const timestamp = now();
+      const signature = tasksSignature(taskList);
+
+      if (!store.isSeeded()) {
+        return seedReconcile({ taskList, signature, timestamp });
       }
 
-      const transitions = taskList.filter((task) => {
-        const previous = previousStates.get(task.id);
-        return previous === undefined || previous.status !== task.status;
-      });
-      const pendingRuns = queueReconcileRuns({
-        store,
-        transitions,
-        stateRows,
-        config,
-        projectList,
-        trackersByBbProject,
-        archivedTaskIds,
-        taskTypes: store.loadTaskTypes(),
-        timestamp,
-      });
-      const currentStates = store.loadTaskStates();
-      const runs = await executeRuns(pendingRuns);
+      const config = await readConfig();
+      const signatureChanged =
+        previousSignature === null || signature !== previousSignature;
+      const archiveDue = shouldCheckAutoArchive(config, timestamp, lastAutoArchiveCheck);
+      const changes: ReconcileTaskChanges = signatureChanged
+        ? await reconcileTaskChanges({
+            taskList,
+            config,
+            archiveDue,
+            signature,
+            timestamp,
+          })
+        : {
+            transitions: 0,
+            runs: [],
+            ...(archiveDue ? loadArchiveSnapshot() : {}),
+          };
 
-      const archiveResult = archiveExpiredTasks({
-        store,
-        config,
-        taskList,
-        currentStates,
-        archivedTaskIds,
-        timestamp,
-        lastCheck: lastAutoArchiveCheck,
-      });
-      lastAutoArchiveCheck = archiveResult.checkedAt;
+      let archiveChanged = false;
+      if (archiveDue) {
+        archiveChanged = archiveExpiredTasks({
+          store,
+          config,
+          taskList,
+          currentStates: changes.statusSince ?? new Map<string, number>(),
+          archivedTaskIds: changes.archivedTaskIds ?? new Set<string>(),
+          timestamp,
+        });
+        lastAutoArchiveCheck = timestamp;
+      }
 
-      store.setSignature(signature);
-      if (signature !== previousSignature || transitions.length > 0 || archiveResult.changed) {
+      if (signatureChanged || archiveChanged) {
         bb.realtime.publish("board-changed", { reason: "tasks" });
       }
-      return { seeded: false, transitions: transitions.length, runs };
+      return { seeded: false, transitions: changes.transitions, runs: changes.runs };
     });
 
   const quickAdd = (input: QuickAddArgs) =>
@@ -1005,97 +1219,66 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       return summarizeTask(current, taskType);
     });
 
+  async function loadVisibleBoardTasks(args: {
+    selectedProjectId: string | null;
+    selectedTrackerId: string | null;
+    showArchived: boolean;
+  }): Promise<TasksTask[]> {
+    if (args.selectedProjectId === null || args.selectedTrackerId === null) return [];
+    const taskList = await tasks.listAllTasks(args.selectedTrackerId);
+    const archivedTaskIds = store.listArchivedTaskIds();
+    return taskList.filter((task) => {
+      const archived = archivedTaskIds.has(task.id);
+      return args.showArchived ? archived : !archived;
+    });
+  }
+
+  function buildBoardTasks(
+    visibleTasks: readonly TasksTask[],
+    projectId: string,
+  ): BoardTask[] {
+    if (visibleTasks.length === 0) return [];
+    const visibleTaskIds = visibleTasks.map((task) => task.id);
+    const taskTypes = store.loadTaskTypes(visibleTaskIds);
+    const mentionsByTask = store.loadTaskPromptMentions(visibleTaskIds);
+    const runsByTask = groupRunsByTask(
+      store.listRunsForTasks(visibleTaskIds, BOARD_RUNS_PER_TASK_LIMIT),
+    );
+    return visibleTasks.map((task) =>
+      toBoardTask({
+        task,
+        projectId,
+        taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
+        mentions: mentionsByTask.get(task.id) ?? [],
+        runs: runsByTask.get(task.id) ?? [],
+      }),
+    );
+  }
+
   const getBoard = (input: BoardGetArgs) =>
     runExclusive(async (): Promise<BoardData> => {
       const [bbProjectList, projectList] = await Promise.all([
         listActiveBbProjects(bb),
         tasks.listProjects(),
       ]);
-      const trackersByBbProject = groupTrackersByBbProject(projectList);
-      const projects: BoardProject[] = bbProjectList.map((bbProject) => {
-        const linkedTrackers = trackersByBbProject.get(bbProject.id) ?? [];
-        const tracker = linkedTrackers.length === 1 ? linkedTrackers[0] : null;
-        return {
-          id: bbProject.id,
-          name: bbProject.name,
-          prefix: tracker?.prefix ?? null,
-          tasksProjectId: tracker?.id ?? null,
-          conflictingTasksProjects:
-            linkedTrackers.length > 1 ? linkedTrackers.map(trackerDisplayName) : [],
-        };
+      const projects = buildBoardProjects(bbProjectList, projectList);
+      const selectedProjectId = await selectBoardProjectId({
+        input,
+        projects,
+        readLastUsedProjectId,
+        rememberUsedProject,
       });
-
-      let selectedProjectId: string | null = null;
-      if (input.projectId !== null) {
-        if (!projects.some((project) => project.id === input.projectId)) {
-          throw new Error(`Project not found: ${input.projectId}`);
-        }
-        selectedProjectId = input.projectId;
-        await rememberUsedProject(selectedProjectId);
-      } else {
-        const lastUsed = await readLastUsedProjectId();
-        if (lastUsed !== null && projects.some((project) => project.id === lastUsed)) {
-          selectedProjectId = lastUsed;
-        }
-        const preferred = input.preferredBbProjectId ?? null;
-        if (
-          selectedProjectId === null &&
-          preferred !== null &&
-          projects.some((project) => project.id === preferred)
-        ) {
-          selectedProjectId = preferred;
-        }
-        if (selectedProjectId === null) {
-          selectedProjectId = projects[0]?.id ?? null;
-        }
-      }
-
-      const taskTypes = store.loadTaskTypes();
-      const runsByTask = new Map<string, BoardRun[]>();
-      for (const run of store.listRuns()) {
-        const existing = runsByTask.get(run.taskId);
-        if (existing === undefined) runsByTask.set(run.taskId, [run]);
-        else existing.push(run);
-      }
-
       const selectedProject =
         selectedProjectId === null
           ? null
           : (projects.find((project) => project.id === selectedProjectId) ?? null);
-      const selectedTrackerId = selectedProject?.tasksProjectId ?? null;
-      const taskList =
-        selectedTrackerId === null ? [] : await tasks.listAllTasks(selectedTrackerId);
-      const archivedTaskIds = store.listArchivedTaskIds();
-      const boardTasks: BoardTask[] =
-        selectedProjectId === null
-          ? []
-          : taskList
-              .filter((task) =>
-                input.showArchived === true
-                  ? archivedTaskIds.has(task.id)
-                  : !archivedTaskIds.has(task.id),
-              )
-              .map((task) => {
-                const promptText = task.description.trim() || task.title;
-                return {
-                  id: task.id,
-                  projectId: selectedProjectId,
-                  key: task.key,
-                  title: task.title,
-                  prompt: {
-                    text: promptText,
-                    mentions: reconcilePromptMentions(
-                      promptText,
-                      store.getTaskPromptMentions(task.id),
-                    ),
-                  },
-                  status: task.status,
-                  taskType: taskTypes.get(task.id) ?? DEFAULT_TASK_TYPE,
-                  createdAt: task.createdAt,
-                  updatedAt: task.updatedAt,
-                  runs: runsByTask.get(task.id) ?? [],
-                };
-              });
+      const visibleTasks = await loadVisibleBoardTasks({
+        selectedProjectId,
+        selectedTrackerId: selectedProject?.tasksProjectId ?? null,
+        showArchived: input.showArchived === true,
+      });
+      const boardTasks =
+        selectedProjectId === null ? [] : buildBoardTasks(visibleTasks, selectedProjectId);
       return { projects, selectedProjectId, tasks: boardTasks };
     });
 
