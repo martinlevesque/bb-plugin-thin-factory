@@ -12,12 +12,14 @@ import {
   multipleLinkedTasksProjectsMessage,
   isDefaultsReady,
   isTaskType,
+  resolveThreadDefaults,
   triggersForTaskType,
   type AttachmentFailure,
   type BoardData,
   type BoardProject,
   type BoardRun,
   type BoardTask,
+  type ModelSelection,
   type MutationResult,
   type PromptDraft,
   type PromptMention,
@@ -158,6 +160,7 @@ export interface QuickAddArgs {
   taskType?: TaskType;
   triggerIds: string[];
   attachments?: QuickAddAttachment[];
+  model?: ModelSelection;
 }
 
 export interface RunTaskArgs {
@@ -165,6 +168,7 @@ export interface RunTaskArgs {
   name?: string;
   environment?: TriggerEnvironment;
   prompt: PromptDraft;
+  model?: ModelSelection;
 }
 
 export interface RetryRunArgs {
@@ -350,15 +354,11 @@ function automaticTransitionTriggers(args: {
   firstEntry: boolean;
 }): Trigger[] {
   const { config, status, taskType, archived, firstEntry } = args;
-  if (
-    archived ||
-    !config.enabledStatuses.includes(status) ||
-    !isDefaultsReady(config.defaults)
-  ) {
-    return [];
-  }
+  if (archived || !config.enabledStatuses.includes(status)) return [];
   return triggersForTaskType(config.triggers[status], taskType).filter(
-    (trigger) => !trigger.firstEntryOnly || firstEntry,
+    (trigger) =>
+      (!trigger.firstEntryOnly || firstEntry) &&
+      isDefaultsReady(resolveThreadDefaults(config.defaults, trigger.model)),
   );
 }
 
@@ -369,20 +369,23 @@ function queueTriggerRuns(args: {
   taskMentions: readonly PromptMention[];
   triggers: readonly Trigger[];
   defaults: ThreadDefaults;
+  modelOverride?: ModelSelection;
   statusEntryId: string;
   now: number;
 }): StoredRun[] {
-  return args.triggers.map((trigger) =>
-    args.store.createPendingRun({
+  return args.triggers.map((trigger) => {
+    const effectiveTrigger =
+      args.modelOverride === undefined ? trigger : { ...trigger, model: args.modelOverride };
+    return args.store.createPendingRun({
       bbProjectId: args.bbProjectId,
       task: args.task,
       taskMentions: args.taskMentions,
-      trigger,
-      defaults: args.defaults,
+      trigger: effectiveTrigger,
+      defaults: resolveThreadDefaults(args.defaults, effectiveTrigger.model),
       statusEntryId: args.statusEntryId,
       now: args.now,
-    }),
-  );
+    });
+  });
 }
 
 interface TaskStateInput {
@@ -503,6 +506,7 @@ function createManualTrigger(input: RunTaskArgs, taskType: TaskType): Trigger {
       mentions: reconcilePromptMentions(input.prompt.text, input.prompt.mentions),
     },
     firstEntryOnly: false,
+    ...(input.model === undefined ? {} : { model: input.model }),
   };
 }
 
@@ -525,7 +529,14 @@ function prepareQuickAdd(
   const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
   const title = taskTitleFromPrompt(prompt.text);
   if (title === null) throw new Error("Write a task prompt first.");
-  if (selected.length > 0 && !isDefaultsReady(config.defaults)) {
+  if (
+    selected.length > 0 &&
+    !selected.every((trigger) =>
+      isDefaultsReady(
+        resolveThreadDefaults(config.defaults, input.model ?? trigger.model),
+      ),
+    )
+  ) {
     throw new Error("Choose a default provider and model in Settings before starting threads.");
   }
   return { taskType, selected, title };
@@ -539,6 +550,7 @@ function persistQuickAddRunState(args: {
   selected: readonly Trigger[];
   config: ThinFactoryConfig;
   bbProjectId: string;
+  modelOverride?: ModelSelection;
   timestamp: number;
 }): StoredRun[] {
   return args.store.inTransaction(() => {
@@ -553,6 +565,7 @@ function persistQuickAddRunState(args: {
       taskMentions: args.prompt.mentions,
       triggers: args.selected,
       defaults: args.config.defaults,
+      modelOverride: args.modelOverride,
       statusEntryId,
       now: args.timestamp,
     });
@@ -791,6 +804,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         selected,
         config,
         bbProjectId: bbProject.id,
+        ...(input.model === undefined ? {} : { modelOverride: input.model }),
         timestamp: now(),
       });
       const attachmentErrors = await uploadStagedAttachments({
@@ -818,7 +832,8 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       }
 
       const config = await readConfig();
-      if (!isDefaultsReady(config.defaults)) {
+      const defaults = resolveThreadDefaults(config.defaults, input.model);
+      if (!isDefaultsReady(defaults)) {
         throw new Error(
           "Choose a default provider and model in Settings before starting threads.",
         );
@@ -831,7 +846,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
         task: current,
         taskMentions: store.getTaskPromptMentions(current.id),
         trigger,
-        defaults: config.defaults,
+        defaults,
         now: now(),
       });
       const [run] = await executeRuns([pending]);

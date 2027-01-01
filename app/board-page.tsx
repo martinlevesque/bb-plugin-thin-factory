@@ -56,7 +56,6 @@ export function ThinFactoryPage() {
         enabledStatuses={state.enabledStatuses}
         loading={state.loading}
         showArchived={state.showArchived}
-        defaultsReady={state.defaultsReady}
         onMoveTask={state.moveTask}
         onEditTask={state.editTask}
         onSetTaskType={state.setTaskType}

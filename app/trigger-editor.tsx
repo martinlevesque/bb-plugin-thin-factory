@@ -1,7 +1,9 @@
 import {
   THREAD_MODES,
   TRIGGER_TASK_TYPES,
+  type ModelSelection,
   type SkillOption,
+  type ThreadDefaults,
   type ThreadMode,
   type Trigger,
   type TriggerTaskType,
@@ -13,6 +15,7 @@ import {
 } from "./labels";
 import { INPUT_CLASS, SECONDARY_BUTTON_SMALL, SELECT_CLASS, TEXTAREA_CLASS } from "./styles";
 import { MentionChips } from "./components/mention-chips";
+import { ModelOverridePicker } from "./components/model-override-picker";
 import { SkillMentionTextarea } from "./components/skill-mention-textarea";
 import { TaskTypeGlyph } from "./components/task-type";
 import { ThreadEnvironmentSelect } from "./components/thread-environment-select";
@@ -21,6 +24,7 @@ export function TriggerEditor({
   statusLabel,
   index,
   trigger,
+  defaults,
   skills,
   onChange,
   onRemove,
@@ -28,10 +32,21 @@ export function TriggerEditor({
   statusLabel: string;
   index: number;
   trigger: Trigger;
+  defaults: ThreadDefaults;
   skills: SkillOption[] | null;
   onChange: (next: Trigger) => void;
   onRemove: () => void;
 }) {
+  const updateModel = (model: ModelSelection | null) => {
+    if (model === null) {
+      const next = { ...trigger };
+      delete next.model;
+      onChange(next);
+      return;
+    }
+    onChange({ ...trigger, model });
+  };
+
   return (
     <div className="space-y-1.5 rounded-md border border-border p-2">
       <div className="flex items-center gap-1.5">
@@ -102,6 +117,12 @@ export function TriggerEditor({
           Remove
         </button>
       </div>
+      <ModelOverridePicker
+        label={`${statusLabel} trigger ${index + 1} model`}
+        defaults={defaults}
+        value={trigger.model ?? null}
+        onChange={updateModel}
+      />
       <SkillMentionTextarea
         aria-label={`${statusLabel} trigger ${index + 1} prompt`}
         placeholder="Describe what this trigger's thread should do. Type / to add a skill."

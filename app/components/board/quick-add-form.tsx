@@ -3,8 +3,13 @@ import type { FormEvent } from "react";
 import { experimental_usePluginId as usePluginId } from "@get-bb/plugin-sdk/app";
 import {
   DEFAULT_TASK_TYPE,
+  defaultConfig,
+  isDefaultsReady,
+  isModelReady,
+  resolveThreadDefaults,
   triggersForTaskType,
   type BoardData,
+  type ModelSelection,
   type PromptDraft,
   type TaskStatus,
   type TaskType,
@@ -58,6 +63,7 @@ export function QuickAddForm({
   const [creating, setCreating] = useState(false);
   const [initialStatus, setInitialStatus] = useState<TaskStatus>("backlog");
   const [initialTaskType, setInitialTaskType] = useState<TaskType>(DEFAULT_TASK_TYPE);
+  const [model, setModel] = useState<ModelSelection | null>(null);
   const [uncheckedTriggers, setUncheckedTriggers] = useState<Set<string>>(() => new Set());
   const [files, setFiles] = useState<File[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
@@ -78,11 +84,18 @@ export function QuickAddForm({
     setUncheckedTriggers(new Set());
   }, [config, initialStatus, initialTaskType]);
 
+  const defaults = config?.defaults ?? defaultConfig().defaults;
   const triggersForStatus = useMemo(
     () => triggersForTaskType(config?.triggers[initialStatus] ?? [], initialTaskType),
     [config, initialStatus, initialTaskType],
   );
-  const canStart = canCreate && defaultsReady;
+  const triggersReady =
+    triggersForStatus.length > 0 &&
+    triggersForStatus.every((trigger) =>
+      isDefaultsReady(resolveThreadDefaults(defaults, model ?? trigger.model)),
+    );
+  const modelReady = model === null ? defaultsReady || triggersReady : isModelReady(model);
+  const canStart = canCreate && modelReady;
   const selectedTriggerIds = useMemo(
     () =>
       canStart
@@ -106,9 +119,11 @@ export function QuickAddForm({
         taskType: initialTaskType,
         triggerIds: selectedTriggerIds,
         attachments: files,
+        ...(model === null ? {} : { model }),
       });
       if (created) {
         updatePrompt({ text: "", mentions: [] });
+        setModel(null);
         setFiles([]);
         setAttachmentError(null);
         setVoiceActive(false);
@@ -177,6 +192,8 @@ export function QuickAddForm({
         statusValue={statusValue}
         enabledStatuses={enabledStatuses}
         initialTaskType={initialTaskType}
+        defaults={defaults}
+        model={model}
         triggers={triggersForStatus}
         uncheckedTriggers={uncheckedTriggers}
         canCreate={canCreate}
@@ -187,6 +204,7 @@ export function QuickAddForm({
         onSelectProject={onSelectProject}
         onSelectStatus={selectStatus}
         onSelectTaskType={selectTaskType}
+        onSelectModel={setModel}
         onToggleTrigger={toggleTrigger}
       />
       <FormMessages
@@ -194,7 +212,7 @@ export function QuickAddForm({
         threadsError={threadsError}
         projectLinkError={projectLinkError}
         configLoaded={config !== null}
-        defaultsReady={defaultsReady}
+        defaultsReady={modelReady}
         onOpenSettings={onOpenSettings}
       />
     </form>

@@ -26,6 +26,7 @@ import {
 import {
   makeBbProject,
   makeConfig,
+  makeModelSelection,
   makeProject,
   makeTrigger,
   makeTask,
@@ -4001,6 +4002,39 @@ describe("RPC schema validation", () => {
     });
     expect(result.success).toBe(true);
   });
+
+  it("accepts model overrides on quick_add and run_task", () => {
+    const model = makeModelSelection();
+    const quickAdd = rpcContract.quick_add.input.safeParse({
+      projectId: "proj_1",
+      prompt: "Do work",
+      status: "todo",
+      taskType: "task",
+      triggerIds: [],
+      attachments: [],
+      model,
+    });
+    const runTask = rpcContract.run_task.input.safeParse({
+      taskId: "t1",
+      name: "Review",
+      environment: "worktree",
+      prompt: { text: "Do work", mentions: [] },
+      model,
+    });
+    expect(quickAdd.success).toBe(true);
+    expect(runTask.success).toBe(true);
+  });
+
+  it("rejects a model override with a blank model", () => {
+    const result = rpcContract.run_task.input.safeParse({
+      taskId: "t1",
+      name: "Review",
+      environment: "worktree",
+      prompt: { text: "Do work", mentions: [] },
+      model: makeModelSelection({ model: " " }),
+    });
+    expect(result.success).toBe(false);
+  });
 });
 
 describe("watcher", () => {
@@ -4898,6 +4932,362 @@ describe("durable trigger runs", () => {
       ]);
       expect(new Set(created.runs.map((run) => run.id)).size).toBe(2);
       expect(ctx.spawnCalls).toHaveLength(3);
+    });
+  });
+});
+
+describe("model overrides", () => {
+  const customModel = makeModelSelection({
+    providerId: "opencode",
+    model: "gpt-5-mini",
+    reasoningLevel: "low",
+    serviceTier: "default",
+  });
+
+  describe("automatic triggers", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        planProviders: ["codex", "opencode", "pi"],
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({ id: "s1", name: "Default model" }),
+              makeTrigger({
+                id: "s2",
+                name: "Custom model",
+                mode: "build",
+                model: customModel,
+                prompt: { text: "Build it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+      ctx.pushTask(
+        makeTask({
+          id: "t2",
+          number: 2,
+          key: "TFT-2",
+          title: "New work",
+          description: "Do it",
+          status: "todo",
+          position: 2,
+        }),
+      );
+      await ctx.core.reconcile();
+    });
+
+    it("uses the configured defaults for triggers without a model override", () => {
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+        permissionMode: "auto",
+      });
+    });
+
+    it("uses each trigger's model override", () => {
+      expect(ctx.spawnCalls[1]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+    });
+  });
+
+  describe("automatic triggers without global thread defaults", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        planProviders: ["opencode"],
+        config: makeConfig({
+          defaults: { providerId: "", model: "" },
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "s1",
+                mode: "build",
+                model: customModel,
+                prompt: { text: "Build it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "todo" })],
+      });
+      await ctx.core.reconcile();
+      ctx.pushTask(
+        makeTask({
+          id: "t2",
+          number: 2,
+          key: "TFT-2",
+          title: "New work",
+          description: "Do it",
+          status: "todo",
+          position: 2,
+        }),
+      );
+      await ctx.core.reconcile();
+    });
+
+    it("runs a trigger that has its own model override", () => {
+      expect(ctx.spawnCalls).toHaveLength(1);
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+    });
+  });
+
+  describe("moveTask", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "s1",
+                mode: "build",
+                model: customModel,
+                prompt: { text: "Build it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+        tasks: [makeTask({ id: "t1", status: "backlog" })],
+      });
+      await ctx.core.reconcile();
+      await ctx.core.moveTask({ taskId: "t1", status: "todo" });
+    });
+
+    it("uses the trigger's model override", () => {
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+    });
+  });
+
+  describe("quickAdd", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        planProviders: ["codex", "opencode", "pi"],
+        config: makeConfig({
+          triggers: {
+            todo: [
+              makeTrigger({
+                id: "s1",
+                name: "Default model",
+                mode: "build",
+                prompt: { text: "Build it", mentions: [] },
+              }),
+              makeTrigger({
+                id: "s2",
+                name: "Trigger model",
+                mode: "build",
+                model: customModel,
+                prompt: { text: "Test it", mentions: [] },
+              }),
+            ],
+          },
+        }),
+      });
+      await ctx.core.reconcile();
+    });
+
+    it("uses each trigger's model without a quick-add override", async () => {
+      await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Fix checkout",
+        status: "todo",
+        triggerIds: ["s1", "s2"],
+      });
+
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "codex",
+        model: "gpt-5",
+        reasoningLevel: "high",
+        serviceTier: "fast",
+      });
+      expect(ctx.spawnCalls[1]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+      });
+    });
+
+    it("applies an explicit quick-add model override to selected triggers", async () => {
+      const quickAddModel = makeModelSelection({
+        providerId: "pi",
+        model: "claude-sonnet",
+        reasoningLevel: "medium",
+        serviceTier: "fast",
+      });
+      await ctx.core.quickAdd({
+        projectId: "proj_1",
+        prompt: "Fix checkout",
+        status: "todo",
+        triggerIds: ["s1", "s2"],
+        model: quickAddModel,
+      });
+
+      expect(ctx.spawnCalls).toHaveLength(2);
+      for (const call of ctx.spawnCalls) {
+        expect(call).toMatchObject({
+          providerId: "pi",
+          model: "claude-sonnet",
+          reasoningLevel: "medium",
+          serviceTier: "fast",
+          permissionMode: "auto",
+        });
+      }
+    });
+  });
+
+  describe("runTask", () => {
+    let ctx: CoreTestContext;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        planProviders: ["codex", "opencode"],
+        config: makeConfig(),
+        tasks: [makeTask()],
+      });
+      await ctx.core.reconcile();
+    });
+
+    it("uses the selected model override and persists it for recovery", async () => {
+      const result = await ctx.core.runTask({
+        taskId: "task_1",
+        name: "Review",
+        prompt: { text: "Review it", mentions: [] },
+        model: customModel,
+      });
+
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+      const stored = openStore(ctx.host.bb).getRun(result.runs[0]!.id)!;
+      expect(stored.launch?.trigger.model).toEqual(customModel);
+      expect(stored.launch?.defaults).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+    });
+
+    it("runs with a model override when global thread defaults are missing", async () => {
+      ctx = await setup({
+        planProviders: ["codex", "opencode"],
+        config: makeConfig({ defaults: { providerId: "", model: "" } }),
+        tasks: [makeTask()],
+      });
+      await ctx.core.reconcile();
+
+      const result = await ctx.core.runTask({
+        taskId: "task_1",
+        prompt: { text: "Review it", mentions: [] },
+        model: customModel,
+      });
+
+      expect(result.runs[0]).toMatchObject({ state: "done", threadId: "thr_1" });
+      expect(ctx.spawnCalls[0]).toMatchObject({
+        providerId: "opencode",
+        model: "gpt-5-mini",
+        reasoningLevel: "low",
+        serviceTier: "default",
+        permissionMode: "auto",
+      });
+    });
+
+    describe("when the spawn fails and the run is retried", () => {
+      let runId: string;
+
+      beforeEach(async () => {
+        ctx.control.failSpawn = () => new Error("provider unavailable");
+        const result = await ctx.core.runTask({
+          taskId: "task_1",
+          name: "Review",
+          prompt: { text: "Review it", mentions: [] },
+          model: customModel,
+        });
+        runId = result.runs[0]!.id;
+        ctx.control.failSpawn = null;
+      });
+
+      it("keeps the model override on retry", async () => {
+        const retried = await ctx.core.retryRun({ runId });
+
+        expect(retried).toMatchObject({ state: "done", threadId: "thr_2" });
+        expect(ctx.spawnCalls[1]).toMatchObject({
+          providerId: "opencode",
+          model: "gpt-5-mini",
+          reasoningLevel: "low",
+          serviceTier: "default",
+          permissionMode: "auto",
+        });
+      });
+    });
+  });
+
+  describe("configuration", () => {
+    it("allows trigger model overrides without global defaults", async () => {
+      const ctx = await setup();
+      const saved = await ctx.core.saveConfig(
+        makeConfig({
+          defaults: { providerId: "", model: "" },
+          triggers: {
+            todo: [makeTrigger({ id: "s1", model: customModel })],
+          },
+        }),
+      );
+
+      expect(saved.triggers.todo[0]?.model).toEqual(customModel);
+    });
+
+    it("rejects an incomplete trigger model override", async () => {
+      const ctx = await setup();
+      const error = await captureError(
+        ctx.core.saveConfig(
+          makeConfig({
+            triggers: {
+              todo: [
+                makeTrigger({
+                  id: "s1",
+                  model: { ...customModel, model: " " },
+                  prompt: { text: "Do it", mentions: [] },
+                }),
+              ],
+            },
+          }),
+        ),
+      );
+      expect(error?.message).toMatch(/Choose a model/);
     });
   });
 });

@@ -117,6 +117,15 @@ const promptDraftSchema = z
     }
   });
 
+export const modelSelectionSchema = z
+  .object({
+    providerId: z.string().trim().min(1, "Choose a model provider."),
+    model: z.string().trim().min(1, "Choose a model."),
+    reasoningLevel: z.string().trim().min(1, "Choose a reasoning level."),
+    serviceTier: z.string().optional(),
+  })
+  .strict();
+
 export const triggerSchema = z
   .object({
     id: z.string().min(1).max(200),
@@ -126,6 +135,7 @@ export const triggerSchema = z
     mode: threadModeSchema.default(DEFAULT_THREAD_MODE),
     prompt: promptDraftSchema,
     firstEntryOnly: z.boolean().default(true),
+    model: modelSelectionSchema.optional(),
   })
   .strict();
 
@@ -166,7 +176,7 @@ export const configSchema = z
         message: "Each status can only be enabled once.",
       });
     }
-    let hasEnabledTriggers = false;
+    let needsDefaultModel = false;
     for (const status of TASK_STATUSES) {
       const enabled = config.enabledStatuses.includes(status);
       const ids = new Set<string>();
@@ -186,10 +196,10 @@ export const configSchema = z
             message: "Trigger prompt cannot be empty.",
           });
         }
+        if (enabled && trigger.model === undefined) needsDefaultModel = true;
       });
-      if (enabled && config.triggers[status].length > 0) hasEnabledTriggers = true;
     }
-    if (hasEnabledTriggers && !isDefaultsReady(config.defaults)) {
+    if (needsDefaultModel && !isDefaultsReady(config.defaults)) {
       ctx.addIssue({
         code: "custom",
         path: ["defaults"],
@@ -289,6 +299,7 @@ export const rpcContract = defineRpcContract({
         taskType: taskTypeSchema.default(DEFAULT_TASK_TYPE),
         triggerIds: z.array(z.string()).default([]),
         attachments: z.array(quickAddAttachmentSchema).default([]),
+        model: modelSelectionSchema.optional(),
       })
       .strict(),
     output: z.object({
@@ -307,6 +318,7 @@ export const rpcContract = defineRpcContract({
           (draft) => draft.text.trim().length > 0,
           "Write a run prompt first.",
         ),
+        model: modelSelectionSchema.optional(),
       })
       .strict(),
     output: z.object({
