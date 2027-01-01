@@ -18,7 +18,6 @@ interface TaskBoardProps {
   enabledStatuses: TaskStatus[];
   loading: boolean;
   showArchived: boolean;
-  defaultsReady: boolean;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
   onEditTask: (task: BoardTask, prompt: PromptDraft) => Promise<boolean>;
   onSetTaskType: (task: BoardTask, taskType: TaskType) => Promise<boolean>;
@@ -34,7 +33,6 @@ export function TaskBoard({
   enabledStatuses,
   loading,
   showArchived,
-  defaultsReady,
   onMoveTask,
   onEditTask,
   onSetTaskType,
@@ -126,7 +124,7 @@ export function TaskBoard({
                 dragging={false}
                 movingDisabled
                 enabledStatuses={enabledStatuses}
-                defaultsReady={defaultsReady}
+                defaults={config.defaults}
                 onDragStart={setDraggedTaskId}
                 onDragEnd={clearDrag}
                 onMoveTask={moveTask}
@@ -179,7 +177,7 @@ export function TaskBoard({
                           dragging={draggedTaskId === task.id}
                           movingDisabled={movingTaskId !== null}
                           enabledStatuses={enabledStatuses}
-                          defaultsReady={defaultsReady}
+                          defaults={config.defaults}
                           onDragStart={setDraggedTaskId}
                           onDragEnd={clearDrag}
                           onMoveTask={moveTask}

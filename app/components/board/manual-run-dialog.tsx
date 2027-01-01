@@ -1,8 +1,12 @@
 import { useRef, useState, type FormEvent } from "react";
 import {
   DEFAULT_TRIGGER_ENVIRONMENT,
+  isDefaultsReady,
+  resolveThreadDefaults,
   type BoardTask,
+  type ModelSelection,
   type PromptDraft,
+  type ThreadDefaults,
   type TriggerEnvironment,
 } from "../../../shared/model";
 import { errorMessage } from "../../../shared/util";
@@ -16,19 +20,20 @@ import {
 } from "../../styles";
 import { MentionChips } from "../mention-chips";
 import { ModalDialog } from "../modal-dialog";
+import { ModelOverridePicker } from "../model-override-picker";
 import { PromptMentionTextarea } from "../skill-mention-textarea";
 import { ThreadEnvironmentSelect } from "../thread-environment-select";
 
 interface ManualRunDialogProps {
   task: BoardTask;
-  defaultsReady: boolean;
+  defaults: ThreadDefaults;
   onCancel: () => void;
   onStart: (input: RunTaskInput) => Promise<boolean>;
 }
 
 export function ManualRunDialog({
   task,
-  defaultsReady,
+  defaults,
   onCancel,
   onStart,
 }: ManualRunDialogProps) {
@@ -36,6 +41,7 @@ export function ManualRunDialog({
   const [environment, setEnvironment] = useState<TriggerEnvironment>(
     DEFAULT_TRIGGER_ENVIRONMENT,
   );
+  const [model, setModel] = useState<ModelSelection | null>(null);
   const [prompt, setPrompt] = useState<PromptDraft>({ text: "", mentions: [] });
   const [starting, setStarting] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
@@ -43,14 +49,21 @@ export function ManualRunDialog({
   const startingRef = useRef(false);
   const { skills, threads, skillsError, threadsError } = usePromptMentionOptions();
   const promptEmpty = prompt.text.trim() === "";
+  const ready = isDefaultsReady(resolveThreadDefaults(defaults, model));
 
   const start = async () => {
-    if (startingRef.current || voiceActive || promptEmpty || !defaultsReady) return;
+    if (startingRef.current || voiceActive || promptEmpty || !ready) return;
     startingRef.current = true;
     setStarting(true);
     setError(null);
     try {
-      if (await onStart({ name, environment, prompt })) onCancel();
+      const started = await onStart({
+        name,
+        environment,
+        prompt,
+        ...(model === null ? {} : { model }),
+      });
+      if (started) onCancel();
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -75,7 +88,8 @@ export function ManualRunDialog({
         <div>
           <h2 className="text-sm font-medium">Add run to {task.key}</h2>
           <p className="mt-1 text-xs text-muted-foreground">
-            Starts with Plan mode and your configured thread defaults.
+            Starts with Plan mode and your configured model unless you pick another for this
+            run.
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -98,6 +112,15 @@ export function ManualRunDialog({
             className="shrink-0 text-xs"
           />
         </div>
+        <ModelOverridePicker
+          label={`Model for ${task.key}`}
+          defaults={defaults}
+          value={model}
+          disabled={starting}
+          allowDefaultReset={false}
+          routing={{ kind: "project", projectId: task.projectId }}
+          onChange={setModel}
+        />
         <PromptMentionTextarea
           aria-label={`Run prompt for ${task.key}`}
           role="textbox"
@@ -117,7 +140,7 @@ export function ManualRunDialog({
         {threadsError === null ? null : (
           <p className="text-xs text-destructive">Threads unavailable: {threadsError}</p>
         )}
-        {defaultsReady ? null : (
+        {ready ? null : (
           <p role="alert" className="text-xs text-destructive">
             Choose a default provider and model in Settings before starting threads.
           </p>
@@ -131,7 +154,7 @@ export function ManualRunDialog({
           <button
             type="submit"
             className={PRIMARY_BUTTON}
-            disabled={starting || voiceActive || promptEmpty || !defaultsReady}
+            disabled={starting || voiceActive || promptEmpty || !ready}
           >
             {starting ? "Starting…" : "Start run"}
           </button>

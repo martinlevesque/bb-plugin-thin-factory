@@ -5,10 +5,12 @@ import {
   enabledStatusesInOrder,
   isDefaultsReady,
   multipleLinkedTasksProjectsMessage,
+  resolveThreadDefaults,
   type AttachmentFailure,
   type BoardData,
   type BoardRun,
   type BoardTask,
+  type ModelSelection,
   type PromptDraft,
   type QuickAddAttachment,
   type TaskStatus,
@@ -30,12 +32,14 @@ export interface QuickAddInput {
   taskType: TaskType;
   triggerIds: string[];
   attachments: File[];
+  model?: ModelSelection;
 }
 
 export interface RunTaskInput {
   name: string;
   environment: TriggerEnvironment;
   prompt: PromptDraft;
+  model?: ModelSelection;
 }
 
 function runNotice(action: string, runs: BoardRun[]): string {
@@ -209,6 +213,7 @@ export function useBoardState(contextProjectId: string | null) {
           taskType: input.taskType,
           triggerIds: input.triggerIds,
           attachments: uploadedAttachments,
+          ...(input.model === undefined ? {} : { model: input.model }),
         });
         const parts = [runNotice(`Created ${result.task.key}`, result.runs)];
         const attachmentNotice = attachmentFailureNotice(result.attachmentErrors ?? []);
@@ -235,7 +240,10 @@ export function useBoardState(contextProjectId: string | null) {
       if (prompt.text.trim() === "") {
         throw new Error("Write a run prompt first.");
       }
-      if (!defaultsReady) {
+      if (
+        config === null ||
+        !isDefaultsReady(resolveThreadDefaults(config.defaults, input.model))
+      ) {
         throw new Error("Choose a default provider and model in Settings before starting threads.");
       }
       try {
@@ -244,6 +252,7 @@ export function useBoardState(contextProjectId: string | null) {
           name: input.name.trim(),
           environment: input.environment,
           prompt,
+          ...(input.model === undefined ? {} : { model: input.model }),
         });
         setNotice(runNotice(`Added run to ${task.key}`, result.runs));
         await refreshBoard(selectedProjectRef.current);
@@ -253,7 +262,7 @@ export function useBoardState(contextProjectId: string | null) {
         throw cause;
       }
     },
-    [defaultsReady, refreshBoard, rpc],
+    [config, refreshBoard, rpc],
   );
 
   const retryRun = useCallback(

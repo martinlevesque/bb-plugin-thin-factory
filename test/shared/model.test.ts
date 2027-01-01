@@ -6,13 +6,16 @@ import {
   TRIGGER_TASK_TYPES,
   enabledStatusesInOrder,
   isDefaultsReady,
+  isModelReady,
   isTaskType,
   isTriggerTaskType,
+  modelSelectionFromDefaults,
+  resolveThreadDefaults,
   taskTypeOrDefault,
   triggerMatchesTaskType,
   triggersForTaskType,
 } from "../../shared/model";
-import { makeConfig, makeTrigger } from "../fixtures";
+import { makeConfig, makeModelSelection, makeTrigger } from "../fixtures";
 
 describe("task type constants", () => {
   it("defines the supported task types with documentation first", () => {
@@ -113,5 +116,93 @@ describe("isDefaultsReady", () => {
 
   it("returns false when the provider is only whitespace", () => {
     expect(isDefaultsReady({ providerId: " ", model: "gpt-5" })).toBe(false);
+  });
+});
+
+describe("isModelReady", () => {
+  it("returns true for a complete model selection", () => {
+    expect(isModelReady(makeModelSelection())).toBe(true);
+  });
+
+  it("returns false for a missing model selection", () => {
+    expect(isModelReady(null)).toBe(false);
+    expect(isModelReady(undefined)).toBe(false);
+  });
+
+  it("returns false when the model is only whitespace", () => {
+    expect(isModelReady(makeModelSelection({ model: " " }))).toBe(false);
+  });
+});
+
+describe("modelSelectionFromDefaults", () => {
+  it("extracts the model fields and service tier", () => {
+    expect(modelSelectionFromDefaults(makeConfig().defaults)).toEqual({
+      providerId: "codex",
+      model: "gpt-5",
+      reasoningLevel: "high",
+      serviceTier: "fast",
+    });
+  });
+
+  it("omits an absent service tier", () => {
+    expect(
+      modelSelectionFromDefaults(makeConfig({ defaults: { serviceTier: undefined } }).defaults),
+    ).not.toHaveProperty("serviceTier");
+  });
+});
+
+describe("resolveThreadDefaults", () => {
+  it("returns the configured defaults without an override", () => {
+    const defaults = makeConfig().defaults;
+    expect(resolveThreadDefaults(defaults)).toBe(defaults);
+  });
+
+  it("replaces model fields while keeping permission mode", () => {
+    const defaults = makeConfig({ defaults: { permissionMode: "full" } }).defaults;
+    expect(
+      resolveThreadDefaults(
+        defaults,
+        makeModelSelection({
+          providerId: "pi",
+          model: "claude-sonnet",
+          reasoningLevel: "medium",
+          serviceTier: "fast",
+        }),
+      ),
+    ).toEqual({
+      providerId: "pi",
+      model: "claude-sonnet",
+      reasoningLevel: "medium",
+      serviceTier: "fast",
+      permissionMode: "full",
+    });
+  });
+
+  it("does not inherit the default service tier for an override without one", () => {
+    const resolved = resolveThreadDefaults(
+      makeConfig().defaults,
+      makeModelSelection({ serviceTier: undefined }),
+    );
+    expect(resolved).not.toHaveProperty("serviceTier");
+  });
+
+  it("replaces an empty default provider and model", () => {
+    const resolved = resolveThreadDefaults(
+      makeConfig({ defaults: { providerId: "", model: "" } }).defaults,
+      makeModelSelection(),
+    );
+    expect(isDefaultsReady(resolved)).toBe(true);
+  });
+});
+
+describe("trigger model configuration", () => {
+  it("keeps triggers without an explicit model", () => {
+    const trigger = makeTrigger({ id: "s1" });
+    expect(trigger).not.toHaveProperty("model");
+  });
+
+  it("supports a per-trigger model override", () => {
+    const trigger = makeTrigger({ id: "s1", model: makeModelSelection() });
+    expect(trigger.model).toEqual(makeModelSelection());
   });
 });

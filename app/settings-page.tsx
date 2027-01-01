@@ -13,6 +13,7 @@ import {
   TASK_STATUSES,
   enabledStatusesInOrder,
   isDefaultsReady,
+  isModelReady,
   type SkillOption,
   type TaskStatus,
   type ThinFactoryConfig,
@@ -187,17 +188,32 @@ export function ThinFactorySettings() {
       triggers: Object.fromEntries(
         TASK_STATUSES.map((status) => [
           status,
-          draft.triggers[status].map((trigger) => ({
-            ...trigger,
-            name: trigger.name.trim(),
-            prompt: {
-              text: trigger.prompt.text,
-              mentions: reconcilePromptMentions(
-                trigger.prompt.text,
-                trigger.prompt.mentions,
-              ),
-            },
-          })),
+          draft.triggers[status].map((trigger) => {
+            const { model, ...rest } = trigger;
+            return {
+              ...rest,
+              name: trigger.name.trim(),
+              prompt: {
+                text: trigger.prompt.text,
+                mentions: reconcilePromptMentions(
+                  trigger.prompt.text,
+                  trigger.prompt.mentions,
+                ),
+              },
+              ...(model === undefined
+                ? {}
+                : {
+                    model: {
+                      providerId: model.providerId.trim(),
+                      model: model.model.trim(),
+                      reasoningLevel: model.reasoningLevel.trim(),
+                      ...(model.serviceTier !== undefined && model.serviceTier !== ""
+                        ? { serviceTier: model.serviceTier }
+                        : {}),
+                    },
+                  }),
+            };
+          }),
         ]),
       ) as Record<TaskStatus, Trigger[]>,
     };
@@ -217,10 +233,20 @@ export function ThinFactorySettings() {
       setSaveError("Fill in or remove empty trigger prompts before saving.");
       return;
     }
-    const hasEnabledTriggers = normalized.enabledStatuses.some(
-      (status) => normalized.triggers[status].length > 0,
+    if (
+      normalized.enabledStatuses.some((status) =>
+        normalized.triggers[status].some(
+          (trigger) => trigger.model !== undefined && !isModelReady(trigger.model),
+        ),
+      )
+    ) {
+      setSaveError("Choose a provider and model for each trigger model override.");
+      return;
+    }
+    const needsDefaultModel = normalized.enabledStatuses.some((status) =>
+      normalized.triggers[status].some((trigger) => trigger.model === undefined),
     );
-    if (hasEnabledTriggers && !isDefaultsReady(normalized.defaults)) {
+    if (needsDefaultModel && !isDefaultsReady(normalized.defaults)) {
       setSaveError("Choose a default provider and model before saving triggers.");
       return;
     }
@@ -242,7 +268,7 @@ export function ThinFactorySettings() {
         <div className="text-sm font-medium">Thread defaults</div>
         <p className="text-xs text-muted-foreground">
           Every thread started by a trigger uses these settings in the project&apos;s
-          default environment, like a new BB thread.
+          default environment, like a new BB thread, unless the trigger overrides its model.
         </p>
         <div className="flex flex-wrap items-center gap-2">
           <ProviderModelPicker
@@ -350,6 +376,7 @@ export function ThinFactorySettings() {
                     statusLabel={STATUS_LABELS[status]}
                     index={index}
                     trigger={trigger}
+                    defaults={draft.defaults}
                     skills={skills}
                     onChange={(next) => replaceTrigger(status, trigger.id, next)}
                     onRemove={() => removeTrigger(status, trigger.id)}

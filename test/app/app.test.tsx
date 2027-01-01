@@ -26,6 +26,7 @@ import {
   makeBoardRun,
   makeBoardTask,
   makeConfig,
+  makeModelSelection,
   makeSkill,
   makeTrigger,
 } from "../fixtures";
@@ -532,6 +533,189 @@ describe("Thin Factory page", () => {
             name: "Create task",
           }) as HTMLButtonElement;
           expect(createButton.disabled).toBe(true);
+        });
+      });
+    });
+  });
+
+  describe("quick add model override", () => {
+    let slot: RenderedSlot;
+    let quickAddCalls: Array<Record<string, unknown>>;
+
+    async function mountQuickAdd(config: ThinFactoryConfig) {
+      quickAddCalls = [];
+      slot = mountBoard({
+        config,
+        rpc: {
+          quick_add: (input) => {
+            quickAddCalls.push(input as Record<string, unknown>);
+            return {
+              task: {
+                id: "t1",
+                key: "TFT-1",
+                title: "Fix checkout",
+                status: input.status,
+                taskType: input.taskType ?? "task",
+              },
+              runs: [],
+            };
+          },
+        },
+      });
+      await waitFor(() =>
+        expect(
+          (slot.getByRole("combobox", { name: "Initial status" }) as HTMLSelectElement)
+            .disabled,
+        ).toBe(false),
+      );
+      return slot;
+    }
+
+    function fillModel(
+      group: HTMLElement,
+      overrides: {
+        providerId?: string;
+        model?: string;
+        reasoningLevel?: string;
+        serviceTier?: string;
+      },
+    ) {
+      if (overrides.providerId !== undefined) {
+        fireEvent.change(within(group).getByLabelText("Provider ID"), {
+          target: { value: overrides.providerId },
+        });
+      }
+      if (overrides.model !== undefined) {
+        fireEvent.change(within(group).getByLabelText("Model"), {
+          target: { value: overrides.model },
+        });
+      }
+      if (overrides.reasoningLevel !== undefined) {
+        fireEvent.change(within(group).getByLabelText("Reasoning level"), {
+          target: { value: overrides.reasoningLevel },
+        });
+      }
+      if (overrides.serviceTier !== undefined) {
+        fireEvent.change(within(group).getByLabelText("Service tier"), {
+          target: { value: overrides.serviceTier },
+        });
+      }
+      fireEvent.click(
+        within(group).getByRole("button", { name: "Apply execution selection" }),
+      );
+    }
+
+    describe("with thread defaults", () => {
+      beforeEach(async () => {
+        await mountQuickAdd(
+          makeConfig({
+            enabledStatuses: ["todo"],
+            triggers: {
+              todo: [
+                makeTrigger({
+                  id: "plan",
+                  name: "Plan it",
+                  prompt: { text: "Plan it", mentions: [] },
+                }),
+              ],
+            },
+          }),
+        );
+      });
+
+      it("defaults the model picker to the thread defaults", async () => {
+        const group = slot.getByRole("group", { name: "Model for new task" });
+        await waitFor(() =>
+          expect(
+            (within(group).getByLabelText("Model") as HTMLInputElement).value,
+          ).toBe("gpt-5"),
+        );
+        expect(
+          (within(group).getByLabelText("Provider ID") as HTMLInputElement).value,
+        ).toBe("codex");
+      });
+
+      describe("when changing the model and creating a task", () => {
+        beforeEach(async () => {
+          fireEvent.change(slot.getByRole("combobox", { name: "Initial status" }), {
+            target: { value: "todo" },
+          });
+          const group = slot.getByRole("group", { name: "Model for new task" });
+          fillModel(group, {
+            providerId: "opencode",
+            model: "gpt-5-mini",
+            reasoningLevel: "low",
+            serviceTier: "default",
+          });
+          fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+            target: { value: "Fix checkout" },
+          });
+          fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+          await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+        });
+
+        it("submits the selected model override", () => {
+          expect(quickAddCalls[0]).toMatchObject({
+            model: {
+              providerId: "opencode",
+              model: "gpt-5-mini",
+              reasoningLevel: "low",
+              serviceTier: "default",
+            },
+          });
+        });
+
+        it("starts the selected trigger", () => {
+          expect(quickAddCalls[0]?.triggerIds).toEqual(["plan"]);
+        });
+
+        it("does not require a Use default action", () => {
+          const group = slot.getByRole("group", { name: "Model for new task" });
+          expect(
+            within(group).queryByRole("button", { name: "Use default model" }),
+          ).toBeNull();
+        });
+      });
+    });
+
+    describe("without global thread defaults", () => {
+      beforeEach(async () => {
+        await mountQuickAdd(
+          makeConfig({
+            enabledStatuses: ["todo"],
+            defaults: { providerId: "", model: "" },
+            triggers: {
+              todo: [
+                makeTrigger({
+                  id: "plan",
+                  name: "Plan it",
+                  model: makeModelSelection(),
+                  prompt: { text: "Plan it", mentions: [] },
+                }),
+              ],
+            },
+          }),
+        );
+      });
+
+      it("starts a trigger after choosing a model override", async () => {
+        fireEvent.change(slot.getByRole("combobox", { name: "Initial status" }), {
+          target: { value: "todo" },
+        });
+        const group = slot.getByRole("group", { name: "Model for new task" });
+        fillModel(group, {
+          providerId: "opencode",
+          model: "different-model",
+        });
+        fireEvent.change(slot.getByRole("textbox", { name: "Task prompt" }), {
+          target: { value: "Fix checkout" },
+        });
+        fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+        await waitFor(() => expect(quickAddCalls).toHaveLength(1));
+
+        expect(quickAddCalls[0]).toMatchObject({
+          model: { providerId: "opencode", model: "different-model" },
+          triggerIds: ["plan"],
         });
       });
     });
@@ -1929,6 +2113,132 @@ describe("Thin Factory page", () => {
       });
     });
 
+    describe("manual runs with model overrides", () => {
+      let slot: RenderedSlot;
+      let runCalls: Array<Record<string, unknown>>;
+
+      function mountManualRun(config: ThinFactoryConfig) {
+        runCalls = [];
+        slot = mountBoard({
+          config,
+          tasks: [
+            makeBoardTask({
+              id: "task_1",
+              key: "TFT-1",
+              title: "Fix checkout",
+            }),
+          ],
+          rpc: {
+            run_task: (input) => {
+              runCalls.push(input as Record<string, unknown>);
+              return {
+                task: {
+                  id: input.taskId,
+                  key: "TFT-1",
+                  title: "Fix checkout",
+                  status: "todo",
+                  taskType: "task",
+                },
+                runs: [],
+              };
+            },
+          },
+        });
+      }
+
+      async function openDialog() {
+        fireEvent.click(await slot.findByRole("button", { name: "Add run to TFT-1" }));
+        await slot.findByRole("dialog", { name: "Add run to TFT-1" });
+        fireEvent.change(slot.getByLabelText("Run prompt for TFT-1"), {
+          target: { value: "Review it" },
+        });
+      }
+
+      function fillModel(group: HTMLElement, providerId: string, model: string) {
+        fireEvent.change(within(group).getByLabelText("Provider ID"), {
+          target: { value: providerId },
+        });
+        fireEvent.change(within(group).getByLabelText("Model"), {
+          target: { value: model },
+        });
+        fireEvent.change(within(group).getByLabelText("Reasoning level"), {
+          target: { value: "low" },
+        });
+        fireEvent.change(within(group).getByLabelText("Service tier"), {
+          target: { value: "default" },
+        });
+        fireEvent.click(
+          within(group).getByRole("button", { name: "Apply execution selection" }),
+        );
+      }
+
+      describe("with thread defaults", () => {
+        beforeEach(async () => {
+          mountManualRun(makeConfig({ enabledStatuses: ["todo"] }));
+          await openDialog();
+        });
+
+        it("defaults the model picker to the thread defaults", () => {
+          const group = slot.getByRole("group", { name: "Model for TFT-1" });
+          expect((within(group).getByLabelText("Model") as HTMLInputElement).value).toBe(
+            "gpt-5",
+          );
+        });
+
+        describe("when changing the model", () => {
+          let group: HTMLElement;
+
+          beforeEach(() => {
+            group = slot.getByRole("group", { name: "Model for TFT-1" });
+            fillModel(group, "opencode", "gpt-5-mini");
+          });
+
+          it("does not require a Use default action", () => {
+            expect(
+              within(group).queryByRole("button", { name: "Use default model" }),
+            ).toBeNull();
+          });
+
+          it("submits the selected model override", async () => {
+            fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+            await waitFor(() => expect(runCalls).toHaveLength(1));
+
+            expect(runCalls[0]).toMatchObject({
+              model: {
+                providerId: "opencode",
+                model: "gpt-5-mini",
+                reasoningLevel: "low",
+                serviceTier: "default",
+              },
+            });
+          });
+        });
+      });
+
+      describe("without global thread defaults", () => {
+        beforeEach(async () => {
+          mountManualRun(
+            makeConfig({
+              enabledStatuses: ["todo"],
+              defaults: { providerId: "", model: "" },
+            }),
+          );
+          await openDialog();
+        });
+
+        it("allows starting with a model override", async () => {
+          const group = slot.getByRole("group", { name: "Model for TFT-1" });
+          fillModel(group, "opencode", "gpt-5-mini");
+          fireEvent.click(slot.getByRole("button", { name: "Start run" }));
+          await waitFor(() => expect(runCalls).toHaveLength(1));
+
+          expect(runCalls[0]).toMatchObject({
+            model: { providerId: "opencode", model: "gpt-5-mini" },
+          });
+        });
+      });
+    });
+
     describe("task links", () => {
       let slot: RenderedSlot;
       let link: HTMLAnchorElement;
@@ -3021,6 +3331,148 @@ describe("Thin Factory settings", () => {
           name: "To do trigger 1 only create a thread on first entry",
         }) as HTMLInputElement;
         expect(firstEntry.checked).toBe(true);
+      });
+    });
+
+    describe("trigger model", () => {
+      let slot: RenderedSlot;
+      let saved: ThinFactoryConfig | null;
+
+      function changeModel(group: HTMLElement) {
+        fireEvent.change(within(group).getByLabelText("Provider ID"), {
+          target: { value: "opencode" },
+        });
+        fireEvent.change(within(group).getByLabelText("Model"), {
+          target: { value: "gpt-5-mini" },
+        });
+        fireEvent.change(within(group).getByLabelText("Reasoning level"), {
+          target: { value: "low" },
+        });
+        fireEvent.change(within(group).getByLabelText("Service tier"), {
+          target: { value: "default" },
+        });
+        fireEvent.click(
+          within(group).getByRole("button", { name: "Apply execution selection" }),
+        );
+      }
+
+      beforeEach(async () => {
+        saved = null;
+        slot = mountSettingsWith(
+          makeConfig({
+            triggers: {
+              todo: [
+                makeTrigger({
+                  id: "todo-trigger",
+                  name: "Plan",
+                  prompt: { text: "Plan it", mentions: [] },
+                }),
+              ],
+            },
+          }),
+          {
+            onSave: (config) => {
+              saved = config;
+            },
+          },
+        );
+        await slot.findByLabelText("To do trigger 1 task type");
+      });
+
+      it("defaults the trigger model to the thread defaults", () => {
+        const group = slot.getByRole("group", { name: "To do trigger 1 model" });
+        expect((within(group).getByLabelText("Model") as HTMLInputElement).value).toBe(
+          "gpt-5",
+        );
+        expect(within(group).queryByRole("button", { name: "Use default model" })).toBeNull();
+      });
+
+      describe("when changing the trigger model", () => {
+        let group: HTMLElement;
+
+        beforeEach(() => {
+          group = slot.getByRole("group", { name: "To do trigger 1 model" });
+          changeModel(group);
+        });
+
+        it("shows the reset to default action", () => {
+          expect(
+            within(group).getByRole("button", { name: "Use default model" }),
+          ).toBeTruthy();
+        });
+
+        it("saves the model override", async () => {
+          fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+          await waitFor(() => expect(saved).not.toBeNull());
+
+          expect(saved!.triggers.todo[0]?.model).toEqual({
+            providerId: "opencode",
+            model: "gpt-5-mini",
+            reasoningLevel: "low",
+            serviceTier: "default",
+          });
+        });
+
+        it("omits the model after resetting to the default", async () => {
+          fireEvent.click(within(group).getByRole("button", { name: "Use default model" }));
+          fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+          await waitFor(() => expect(saved).not.toBeNull());
+
+          expect(saved!.triggers.todo[0]).not.toHaveProperty("model");
+        });
+      });
+
+    });
+
+    describe("trigger model without global thread defaults", () => {
+      let saved: ThinFactoryConfig | null;
+
+      beforeEach(async () => {
+        saved = null;
+        const slot = mountSettingsWith(
+          makeConfig({
+            defaults: { providerId: "", model: "" },
+            enabledStatuses: ["backlog"],
+          }),
+          {
+            onSave: (config) => {
+              saved = config;
+            },
+          },
+        );
+        await slot.findByText("Triggers");
+        fireEvent.click(slot.getByRole("button", { name: "Add trigger for Backlog" }));
+        await slot.findByLabelText("Backlog trigger 1 prompt");
+        fireEvent.change(slot.getByLabelText("Backlog trigger 1 prompt"), {
+          target: { value: "Do the work" },
+        });
+        const group = slot.getByRole("group", { name: "Backlog trigger 1 model" });
+        fireEvent.change(within(group).getByLabelText("Provider ID"), {
+          target: { value: "opencode" },
+        });
+        fireEvent.change(within(group).getByLabelText("Model"), {
+          target: { value: "gpt-5-mini" },
+        });
+        fireEvent.change(within(group).getByLabelText("Reasoning level"), {
+          target: { value: "low" },
+        });
+        fireEvent.change(within(group).getByLabelText("Service tier"), {
+          target: { value: "default" },
+        });
+        fireEvent.click(
+          within(group).getByRole("button", { name: "Apply execution selection" }),
+        );
+        fireEvent.click(slot.getByRole("button", { name: "Save settings" }));
+        await waitFor(() => expect(saved).not.toBeNull());
+      });
+
+      it("saves the trigger's model override", () => {
+        expect(saved!.triggers.backlog[0]?.model).toEqual({
+          providerId: "opencode",
+          model: "gpt-5-mini",
+          reasoningLevel: "low",
+          serviceTier: "default",
+        });
       });
     });
 

@@ -1,7 +1,9 @@
 import type {
   BoardData,
+  ModelSelection,
   TaskStatus,
   TaskType,
+  ThreadDefaults,
   Trigger,
 } from "../../../../shared/model";
 import { TASK_TYPES } from "../../../../shared/model";
@@ -13,6 +15,7 @@ import {
   TRIGGER_TASK_TYPE_LABELS,
 } from "../../../labels";
 import { PRIMARY_BUTTON, SELECT_CLASS } from "../../../styles";
+import { ModelOverridePicker } from "../../model-override-picker";
 import { TaskTypeGlyph } from "../../task-type";
 
 interface TaskControlsProps {
@@ -24,6 +27,8 @@ interface TaskControlsProps {
   statusValue: string;
   enabledStatuses: readonly TaskStatus[];
   initialTaskType: TaskType;
+  defaults: ThreadDefaults;
+  model: ModelSelection | null;
   triggers: readonly Trigger[];
   uncheckedTriggers: ReadonlySet<string>;
   canCreate: boolean;
@@ -34,6 +39,7 @@ interface TaskControlsProps {
   onSelectProject: (projectId: string) => void;
   onSelectStatus: (status: TaskStatus) => void;
   onSelectTaskType: (taskType: TaskType) => void;
+  onSelectModel: (model: ModelSelection | null) => void;
   onToggleTrigger: (triggerId: string, checked: boolean) => void;
 }
 
@@ -46,6 +52,8 @@ export function TaskControls({
   statusValue,
   enabledStatuses,
   initialTaskType,
+  defaults,
+  model,
   triggers,
   uncheckedTriggers,
   canCreate,
@@ -56,6 +64,7 @@ export function TaskControls({
   onSelectProject,
   onSelectStatus,
   onSelectTaskType,
+  onSelectModel,
   onToggleTrigger,
 }: TaskControlsProps) {
   return (
@@ -110,6 +119,21 @@ export function TaskControls({
           </option>
         ))}
       </select>
+      {configLoaded ? (
+        <ModelOverridePicker
+          label="Model for new task"
+          defaults={defaults}
+          value={model}
+          disabled={creating}
+          allowDefaultReset={false}
+          routing={
+            selectedProjectId === null
+              ? undefined
+              : { kind: "project", projectId: selectedProjectId }
+          }
+          onChange={onSelectModel}
+        />
+      ) : null}
       {triggers.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5">
           {triggers.map((trigger) => (

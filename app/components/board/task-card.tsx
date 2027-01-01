@@ -7,6 +7,7 @@ import {
   type PromptDraft,
   type TaskStatus,
   type TaskType,
+  type ThreadDefaults,
 } from "../../../shared/model";
 import { promptDraftsEqual, reconcilePromptMentions } from "../../../shared/prompt";
 import type { RunTaskInput } from "../../use-board-state";
@@ -26,7 +27,7 @@ interface TaskCardProps {
   dragging: boolean;
   movingDisabled: boolean;
   enabledStatuses: readonly TaskStatus[];
-  defaultsReady: boolean;
+  defaults: ThreadDefaults;
   onDragStart: (taskId: string) => void;
   onDragEnd: () => void;
   onMoveTask: (task: BoardTask, status: TaskStatus) => Promise<void>;
@@ -130,7 +131,7 @@ export function TaskCard({
   dragging,
   movingDisabled,
   enabledStatuses,
-  defaultsReady,
+  defaults,
   onDragStart,
   onDragEnd,
   onMoveTask,
@@ -368,7 +369,7 @@ export function TaskCard({
       {addingRun && !archived ? (
         <ManualRunDialog
           task={task}
-          defaultsReady={defaultsReady}
+          defaults={defaults}
           onCancel={() => setAddingRun(false)}
           onStart={(input) => onRunTask(task, input)}
         />

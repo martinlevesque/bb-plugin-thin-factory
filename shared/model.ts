@@ -123,6 +123,13 @@ export interface PromptDraft {
   mentions: PromptMention[];
 }
 
+export interface ModelSelection {
+  providerId: string;
+  model: string;
+  reasoningLevel: string;
+  serviceTier?: string;
+}
+
 export interface Trigger {
   id: string;
   name: string;
@@ -131,13 +138,10 @@ export interface Trigger {
   mode: ThreadMode;
   prompt: PromptDraft;
   firstEntryOnly: boolean;
+  model?: ModelSelection;
 }
 
-export interface ThreadDefaults {
-  providerId: string;
-  model: string;
-  reasoningLevel: string;
-  serviceTier?: string;
+export interface ThreadDefaults extends ModelSelection {
   permissionMode: PermissionMode;
 }
 
@@ -236,8 +240,46 @@ export function defaultConfig(): ThinFactoryConfig {
   };
 }
 
+export function isModelReady(
+  model: Pick<ModelSelection, "providerId" | "model"> | null | undefined,
+): boolean {
+  return (
+    model !== null &&
+    model !== undefined &&
+    model.providerId.trim() !== "" &&
+    model.model.trim() !== ""
+  );
+}
+
 export function isDefaultsReady(defaults: Pick<ThreadDefaults, "providerId" | "model">): boolean {
-  return defaults.providerId.trim() !== "" && defaults.model.trim() !== "";
+  return isModelReady(defaults);
+}
+
+export function modelSelectionFromDefaults(
+  defaults: Pick<ThreadDefaults, "providerId" | "model" | "reasoningLevel" | "serviceTier">,
+): ModelSelection {
+  return {
+    providerId: defaults.providerId,
+    model: defaults.model,
+    reasoningLevel: defaults.reasoningLevel,
+    ...(defaults.serviceTier !== undefined ? { serviceTier: defaults.serviceTier } : {}),
+  };
+}
+
+export function resolveThreadDefaults(
+  defaults: ThreadDefaults,
+  override?: ModelSelection | null,
+): ThreadDefaults {
+  if (override === undefined || override === null) return defaults;
+  return {
+    providerId: override.providerId,
+    model: override.model,
+    reasoningLevel: override.reasoningLevel,
+    ...(override.serviceTier !== undefined && override.serviceTier !== ""
+      ? { serviceTier: override.serviceTier }
+      : {}),
+    permissionMode: defaults.permissionMode,
+  };
 }
 
 export function enabledStatusesInOrder(config: Pick<ThinFactoryConfig, "enabledStatuses">): TaskStatus[] {

@@ -3,6 +3,7 @@ import {
   type BoardProject,
   type BoardRun,
   type BoardTask,
+  type ModelSelection,
   type PromptDraft,
   type PromptMention,
   type SkillOption,
@@ -150,6 +151,18 @@ export function makeSkillMention(
     },
   };
   return { text: `${token} do the work`, mentions: [mention] };
+}
+
+export function makeModelSelection(
+  overrides: Partial<ModelSelection> = {},
+): ModelSelection {
+  return {
+    providerId: "opencode",
+    model: "gpt-5-mini",
+    reasoningLevel: "low",
+    serviceTier: "default",
+    ...overrides,
+  };
 }
 
 export function makeTrigger(overrides: Partial<Trigger> & { id: string }): Trigger {
