@@ -3002,6 +3002,114 @@ describe("Thin Factory page", () => {
         await slot.behavior.emitRealtime("board-changed", { projectId: "proj_1" });
         await waitFor(() => expect(boardCalls).toBeGreaterThan(callsBeforeRealtime));
       });
+
+      it("refreshes when board-changed names the linked Tasks project", async () => {
+        const callsBeforeRealtime = boardCalls;
+        await slot.behavior.emitRealtime("board-changed", { projectId: "tp_1" });
+        await waitFor(() => expect(boardCalls).toBeGreaterThan(callsBeforeRealtime));
+      });
+
+      it("ignores board-changed signals for another project", async () => {
+        const callsBeforeRealtime = boardCalls;
+        await slot.behavior.emitRealtime("board-changed", { projectId: "proj_other" });
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(boardCalls).toBe(callsBeforeRealtime);
+      });
+    });
+
+    describe("refresh coalescing", () => {
+      let slot: RenderedSlot;
+      let boardCalls: number;
+      let boardTasks: BoardTask[];
+      let boardGate: Promise<void> | null;
+      let releaseBoard: (() => void) | null;
+      let moveHandlerFinished: boolean;
+
+      beforeEach(async () => {
+        boardCalls = 0;
+        boardGate = null;
+        releaseBoard = null;
+        moveHandlerFinished = false;
+        boardTasks = [
+          makeBoardTask({
+            id: "t1",
+            key: "TFT-1",
+            title: "Fix checkout",
+            status: "todo",
+          }),
+        ];
+        slot = mountBoard({
+          config: makeConfig({ enabledStatuses: ["todo", "done"] }),
+          rpc: {
+            board_get: async () => {
+              boardCalls += 1;
+              const snapshot = boardTasks;
+              if (boardGate !== null) await boardGate;
+              return {
+                projects: [makeBoardProject()],
+                selectedProjectId: "proj_1",
+                tasks: snapshot,
+              };
+            },
+            move_task: async (input) => {
+              boardTasks = boardTasks.map((task) =>
+                task.id === input.taskId ? { ...task, status: input.status } : task,
+              );
+              await slot.behavior.emitRealtime("board-changed", { projectId: "tp_1" });
+              moveHandlerFinished = true;
+              return {
+                task: {
+                  id: input.taskId,
+                  key: "TFT-1",
+                  title: "Fix checkout",
+                  status: input.status,
+                  taskType: "task",
+                },
+                runs: [],
+              };
+            },
+          },
+        });
+        await slot.findByText("Fix checkout");
+      });
+
+      it("coalesces the mutation refresh with a matching board-changed signal", async () => {
+        const callsBeforeMove = boardCalls;
+        boardGate = new Promise<void>((resolve) => {
+          releaseBoard = resolve;
+        });
+        const statusSelect = slot.getByRole("combobox", {
+          name: "Status for TFT-1",
+        }) as HTMLSelectElement;
+        fireEvent.change(statusSelect, { target: { value: "done" } });
+        await waitFor(() => expect(boardCalls).toBe(callsBeforeMove + 1));
+        releaseBoard!();
+        await waitFor(() => {
+          const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+          expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+        });
+        expect(boardCalls).toBe(callsBeforeMove + 1);
+      });
+
+      it("ignores an older response that started before the mutation", async () => {
+        const callsBeforeSignal = boardCalls;
+        boardGate = new Promise<void>((resolve) => {
+          releaseBoard = resolve;
+        });
+        await slot.behavior.emitRealtime("board-changed", { projectId: "tp_1" });
+        await waitFor(() => expect(boardCalls).toBe(callsBeforeSignal + 1));
+        const statusSelect = slot.getByRole("combobox", {
+          name: "Status for TFT-1",
+        }) as HTMLSelectElement;
+        fireEvent.change(statusSelect, { target: { value: "done" } });
+        await waitFor(() => expect(moveHandlerFinished).toBe(true));
+        releaseBoard!();
+        await waitFor(() => {
+          const doneColumn = slot.getByRole("region", { name: "Done tasks" });
+          expect(within(doneColumn).getByText("TFT-1")).toBeTruthy();
+        });
+        expect(boardCalls).toBe(callsBeforeSignal + 2);
+      });
     });
 
     describe("realtime task type refresh", () => {

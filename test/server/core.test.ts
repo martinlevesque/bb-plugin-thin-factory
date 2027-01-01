@@ -69,6 +69,7 @@ interface Control {
   spawnHandler: ((args: unknown, callNumber: number) => Promise<{ id: string }>) | null;
   failAttach: boolean;
   listProjectsHandler: (() => Promise<TasksProject[]>) | null;
+  listAllTasksHandler: (() => Promise<TasksTask[]>) | null;
   failUpdateAfterCommit: Error | null;
   failListProjects: unknown;
   failListAll: unknown;
@@ -255,11 +256,15 @@ function createTasksRpcHandler(state: TasksTestState) {
     if (method === "listAllTasks") {
       if (state.control.failListAll !== null) throw state.control.failListAll;
       const projectId = input.projectId;
+      const tasks =
+        state.control.listAllTasksHandler === null
+          ? state.tasks
+          : await state.control.listAllTasksHandler();
       return {
         tasks:
           projectId === undefined
-            ? state.tasks
-            : state.tasks.filter((task) => task.projectId === projectId),
+            ? tasks
+            : tasks.filter((task) => task.projectId === projectId),
       };
     }
     if (method === "getTask") {
@@ -387,6 +392,7 @@ async function setup(options: SetupOptions = {}) {
     spawnHandler: null,
     failAttach: false,
     listProjectsHandler: null,
+    listAllTasksHandler: null,
     failUpdateAfterCommit: null,
     failListProjects: null,
     failListAll: null,
@@ -465,10 +471,77 @@ async function setup(options: SetupOptions = {}) {
         task.id === taskId ? { ...task, ...overrides } : task,
       );
     },
+    removeTask(taskId: string) {
+      tasksState.tasks = tasksState.tasks.filter((task) => task.id !== taskId);
+    },
   };
 }
 
 type CoreTestContext = Awaited<ReturnType<typeof setup>>;
+
+interface StoredTaskStateRow {
+  task_id: string;
+  project_id: string;
+  status: TaskStatus;
+  status_since: number;
+  status_entry_id: string;
+  updated_at: number;
+}
+
+function sqliteChangeCount(ctx: CoreTestContext): number {
+  const row = ctx.host.bb.storage
+    .database()
+    .prepare("SELECT total_changes() AS changes")
+    .get() as { changes: number };
+  return row.changes;
+}
+
+function readTaskStateRows(ctx: CoreTestContext): StoredTaskStateRow[] {
+  return ctx.host.bb.storage
+    .database()
+    .prepare(
+      `SELECT task_id, project_id, status, status_since, status_entry_id, updated_at
+       FROM task_state ORDER BY task_id`,
+    )
+    .all() as StoredTaskStateRow[];
+}
+
+function captureSqliteStatements(ctx: CoreTestContext) {
+  const db = ctx.host.bb.storage.database();
+  const originalPrepare = db.prepare;
+  const statements: string[] = [];
+  const mutableDb = db as unknown as { prepare: (sql: string) => unknown };
+  mutableDb.prepare = (sql: string) => {
+    statements.push(sql);
+    return originalPrepare.call(db, sql);
+  };
+  return {
+    statements,
+    restore() {
+      mutableDb.prepare = originalPrepare;
+    },
+  };
+}
+
+function makeStoredRun(
+  ctx: CoreTestContext,
+  task: TasksTask,
+  index: number,
+  now: number,
+): StoredRun {
+  return openStore(ctx.host.bb).createPendingRun({
+    bbProjectId: "proj_1",
+    task,
+    trigger: makeTrigger({
+      id: `trigger_${index}`,
+      name: `Run ${index}`,
+      prompt: { text: "Run it", mentions: [] },
+    }),
+    defaults: makeConfig().defaults,
+    statusEntryId: `entry_${index}`,
+    now,
+  });
+}
 
 function savePendingRun(ctx: CoreTestContext, now = 0): StoredRun {
   return openStore(ctx.host.bb).createPendingRun({
@@ -1254,6 +1327,251 @@ describe("reconcile", () => {
   });
 });
 
+describe("reconcile storage work", () => {
+  describe("with an unchanged task snapshot", () => {
+    let ctx: CoreTestContext;
+    let changesBefore: number;
+    let rowsBefore: StoredTaskStateRow[];
+    let signalsBefore: number;
+    let result: ReconcileResult;
+    let statements: string[];
+
+    beforeEach(async () => {
+      ctx = await setup({
+        tasks: [
+          makeTask({ id: "t1", position: 1 }),
+          makeTask({ id: "t2", number: 2, key: "TFT-2", position: 2 }),
+          makeTask({ id: "t3", number: 3, key: "TFT-3", position: 3 }),
+        ],
+      });
+      await ctx.core.reconcile();
+      rowsBefore = readTaskStateRows(ctx);
+      changesBefore = sqliteChangeCount(ctx);
+      signalsBefore = ctx.host.harness.inspection.realtimeSignals.length;
+      const capture = captureSqliteStatements(ctx);
+      try {
+        result = await ctx.core.reconcile();
+        statements = [...capture.statements];
+      } finally {
+        capture.restore();
+      }
+    });
+
+    it("reports no transitions or runs", () => {
+      expect(result).toEqual({ seeded: false, transitions: 0, runs: [] });
+    });
+
+    it("does not rewrite task_state rows", () => {
+      expect(readTaskStateRows(ctx)).toEqual(rowsBefore);
+      expect(sqliteChangeCount(ctx)).toBe(changesBefore);
+    });
+
+    it("does not query task_state", () => {
+      expect(statements.filter((sql) => /from task_state/i.test(sql))).toEqual([]);
+    });
+
+    it("does not reload Tasks projects", () => {
+      expect(ctx.rpcCalls.filter((call) => call.method === "listProjects")).toHaveLength(0);
+    });
+
+    it("does not publish a board change", () => {
+      expect(ctx.host.harness.inspection.realtimeSignals).toHaveLength(signalsBefore);
+    });
+  });
+
+  describe("when tasks change incrementally", () => {
+    let ctx: CoreTestContext;
+    let rowsBefore: StoredTaskStateRow[];
+    let changesBefore: number;
+    let result: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        tasks: [
+          makeTask({ id: "t1", status: "todo", position: 1 }),
+          makeTask({ id: "t2", number: 2, key: "TFT-2", status: "todo", position: 2 }),
+          makeTask({ id: "t3", number: 3, key: "TFT-3", status: "todo", position: 3 }),
+          makeTask({ id: "t4", number: 4, key: "TFT-4", status: "todo", position: 4 }),
+        ],
+      });
+      await ctx.core.reconcile();
+      rowsBefore = readTaskStateRows(ctx);
+    });
+
+    describe("when a task is added", () => {
+      beforeEach(async () => {
+        ctx.pushTask(
+          makeTask({ id: "t5", number: 5, key: "TFT-5", status: "todo", position: 5 }),
+        );
+        changesBefore = sqliteChangeCount(ctx);
+        result = await ctx.core.reconcile();
+      });
+
+      it("inserts the new task row", () => {
+        expect(readTaskStateRows(ctx).find((row) => row.task_id === "t5")).toMatchObject({
+          project_id: "tp_1",
+          status: "todo",
+        });
+      });
+
+      it("leaves existing task rows untouched", () => {
+        const rowsAfter = readTaskStateRows(ctx);
+        for (const row of rowsBefore) {
+          expect(rowsAfter.find((entry) => entry.task_id === row.task_id)).toEqual(row);
+        }
+      });
+
+      it("writes only the changed row and transition bookkeeping", () => {
+        expect(sqliteChangeCount(ctx) - changesBefore).toBeLessThanOrEqual(4);
+      });
+
+      it("reports one transition", () => {
+        expect(result.transitions).toBe(1);
+      });
+    });
+
+    describe("when a task changes status", () => {
+      let statements: string[];
+
+      beforeEach(async () => {
+        ctx.setTaskStatus("t2", "in_progress");
+        changesBefore = sqliteChangeCount(ctx);
+        const capture = captureSqliteStatements(ctx);
+        try {
+          result = await ctx.core.reconcile();
+          statements = [...capture.statements];
+        } finally {
+          capture.restore();
+        }
+      });
+
+      it("updates the changed task row", () => {
+        expect(readTaskStateRows(ctx).find((row) => row.task_id === "t2")).toMatchObject({
+          project_id: "tp_1",
+          status: "in_progress",
+        });
+      });
+
+      it("loads task types only for transitioned tasks", () => {
+        const typeQueries = statements.filter((sql) => /from task_types/i.test(sql));
+        expect(typeQueries).toHaveLength(1);
+        expect(typeQueries[0]).toMatch(/where task_id in/i);
+      });
+
+      it("assigns a new status entry id to the changed task", () => {
+        const before = rowsBefore.find((row) => row.task_id === "t2")!;
+        const after = readTaskStateRows(ctx).find((row) => row.task_id === "t2")!;
+        expect(after.status_entry_id).not.toBe(before.status_entry_id);
+      });
+
+      it("leaves unchanged task rows untouched", () => {
+        const rowsAfter = readTaskStateRows(ctx);
+        for (const row of rowsBefore.filter((entry) => entry.task_id !== "t2")) {
+          expect(rowsAfter.find((entry) => entry.task_id === row.task_id)).toEqual(row);
+        }
+      });
+
+      it("writes only the changed row and transition bookkeeping", () => {
+        expect(sqliteChangeCount(ctx) - changesBefore).toBeLessThanOrEqual(4);
+      });
+
+      it("reports one transition", () => {
+        expect(result.transitions).toBe(1);
+      });
+    });
+
+    describe("when a task is removed", () => {
+      beforeEach(async () => {
+        ctx.removeTask("t3");
+        changesBefore = sqliteChangeCount(ctx);
+        result = await ctx.core.reconcile();
+      });
+
+      it("deletes only the removed task row", () => {
+        expect(readTaskStateRows(ctx).map((row) => row.task_id)).toEqual([
+          "t1",
+          "t2",
+          "t4",
+        ]);
+      });
+
+      it("leaves remaining task rows untouched", () => {
+        const rowsAfter = readTaskStateRows(ctx);
+        for (const row of rowsBefore.filter((entry) => entry.task_id !== "t3")) {
+          expect(rowsAfter.find((entry) => entry.task_id === row.task_id)).toEqual(row);
+        }
+      });
+
+      it("writes only the delete and signature update", () => {
+        expect(sqliteChangeCount(ctx) - changesBefore).toBeLessThanOrEqual(2);
+      });
+
+      it("reports no transitions", () => {
+        expect(result.transitions).toBe(0);
+      });
+    });
+
+    describe("when only task text changes", () => {
+      beforeEach(async () => {
+        ctx.editTask("t2", {
+          title: "Renamed without a status change",
+          updatedAt: "2026-01-02T00:00:00.000Z",
+        });
+        changesBefore = sqliteChangeCount(ctx);
+        result = await ctx.core.reconcile();
+      });
+
+      it("does not rewrite any task_state row", () => {
+        expect(readTaskStateRows(ctx)).toEqual(rowsBefore);
+      });
+
+      it("writes only the signature update", () => {
+        expect(sqliteChangeCount(ctx) - changesBefore).toBe(1);
+      });
+
+      it("reports no transitions", () => {
+        expect(result.transitions).toBe(0);
+      });
+    });
+  });
+
+  describe("when an incrementally persisted task enters an enabled status", () => {
+    let ctx: CoreTestContext;
+    let result: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: { in_progress: [makeTrigger({ id: "s_ip" })] },
+        }),
+        tasks: [
+          makeTask({ id: "t1", status: "todo", position: 1 }),
+          makeTask({ id: "t2", number: 2, key: "TFT-2", status: "todo", position: 2 }),
+        ],
+      });
+      await ctx.core.reconcile();
+      ctx.setTaskStatus("t1", "in_progress");
+      result = await ctx.core.reconcile();
+    });
+
+    it("starts the transition trigger once", () => {
+      expect(result.runs.map((run) => run.triggerId)).toEqual(["s_ip"]);
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+
+    describe("on the next unchanged reconcile", () => {
+      beforeEach(async () => {
+        result = await ctx.core.reconcile();
+      });
+
+      it("does not replay the transition", () => {
+        expect(result).toEqual({ seeded: false, transitions: 0, runs: [] });
+        expect(ctx.spawnCalls).toHaveLength(1);
+      });
+    });
+  });
+});
+
 describe("automatic archiving", () => {
   let timestamp: number;
   let ctx: CoreTestContext;
@@ -1607,6 +1925,37 @@ describe("automatic archiving", () => {
         });
       });
     }
+  });
+
+  describe("unchanged task snapshots", () => {
+    let ctx: CoreTestContext;
+    let rowsBefore: StoredTaskStateRow[];
+    let changesBefore: number;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({ autoArchiveDays: 1 }),
+        tasks: [makeTask({ id: "t1", status: "done" })],
+        now: () => timestamp,
+      });
+      await ctx.core.reconcile();
+      rowsBefore = readTaskStateRows(ctx);
+      changesBefore = sqliteChangeCount(ctx);
+      timestamp += DAY_MS;
+      await ctx.core.reconcile();
+    });
+
+    it("archives the task at the configured threshold", async () => {
+      expect(await boardTaskIds(ctx.core, true)).toEqual(["t1"]);
+    });
+
+    it("does not rewrite task_state rows while archiving", () => {
+      expect(readTaskStateRows(ctx)).toEqual(rowsBefore);
+    });
+
+    it("writes only the archive record", () => {
+      expect(sqliteChangeCount(ctx) - changesBefore).toBe(1);
+    });
   });
 
   describe("archived task triggers", () => {
@@ -3038,6 +3387,36 @@ describe("moveTask", () => {
     });
   });
 
+  describe("serialization with reconcile", () => {
+    let ctx: CoreTestContext;
+    let moved: MoveTaskResult;
+    let reconciled: ReconcileResult;
+
+    beforeEach(async () => {
+      ctx = await setup({
+        config: makeConfig({
+          triggers: { todo: [makeTrigger({ id: "s1" })] },
+        }),
+        tasks: [makeTask({ id: "t1", status: "backlog" })],
+      });
+      await ctx.core.reconcile();
+      [moved, reconciled] = await Promise.all([
+        ctx.core.moveTask({ taskId: "t1", status: "todo" }),
+        ctx.core.reconcile(),
+      ]);
+    });
+
+    it("starts the move run once", () => {
+      expect(moved.runs.map((run) => run.triggerId)).toEqual(["s1"]);
+      expect(ctx.spawnCalls).toHaveLength(1);
+    });
+
+    it("returns no duplicate reconcile runs", () => {
+      expect(reconciled.runs).toEqual([]);
+      expect(reconciled.transitions).toBe(0);
+    });
+  });
+
   describe("with multiple Tasks projects linked to the BB project", () => {
     let ctx: CoreTestContext;
     let moved: MoveTaskResult;
@@ -3638,6 +4017,40 @@ describe("config", () => {
         ),
       ).toBe(true);
     });
+
+    describe("when saving the same config again", () => {
+      let signalsBefore: number;
+
+      beforeEach(async () => {
+        signalsBefore = ctx.host.harness.inspection.realtimeSignals.length;
+        await ctx.core.saveConfig(config);
+      });
+
+      it("does not publish another config or board change", () => {
+        expect(ctx.host.harness.inspection.realtimeSignals).toHaveLength(signalsBefore);
+      });
+    });
+  });
+
+  describe("saving over an invalid stored config", () => {
+    let ctx: CoreTestContext;
+    let signalsBefore: number;
+
+    beforeEach(async () => {
+      ctx = await setup();
+      await ctx.host.bb.storage.kv.set("config", { invalid: true });
+      signalsBefore = ctx.host.harness.inspection.realtimeSignals.length;
+      await ctx.core.saveConfig(makeConfig());
+    });
+
+    it("replaces the invalid stored config", async () => {
+      expect(await ctx.core.getConfig()).toEqual(makeConfig());
+    });
+
+    it("publishes the config change", () => {
+      const signals = ctx.host.harness.inspection.realtimeSignals.slice(signalsBefore);
+      expect(signals.some((signal) => signal.channel === "config-changed")).toBe(true);
+    });
   });
 
   describe("saving an Any task type trigger", () => {
@@ -4074,29 +4487,29 @@ describe("watcher recovery shutdown", () => {
   it("does not start recovery after reconciliation is aborted", async () => {
     const ctx = await setup({ tasks: [makeTask()] });
     savePendingRun(ctx);
-    let releaseProjects!: () => void;
-    let notifyProjectsCalled!: () => void;
-    const projectsCalled = new Promise<void>((resolve) => {
-      notifyProjectsCalled = resolve;
+    let releaseTasks!: () => void;
+    let notifyTasksCalled!: () => void;
+    const tasksCalled = new Promise<void>((resolve) => {
+      notifyTasksCalled = resolve;
     });
-    const projectsReleased = new Promise<void>((resolve) => {
-      releaseProjects = resolve;
+    const tasksReleased = new Promise<void>((resolve) => {
+      releaseTasks = resolve;
     });
     let firstCall = true;
-    ctx.control.listProjectsHandler = async () => {
+    ctx.control.listAllTasksHandler = async () => {
       if (firstCall) {
         firstCall = false;
-        notifyProjectsCalled();
-        await projectsReleased;
+        notifyTasksCalled();
+        await tasksReleased;
       }
-      return [makeProject()];
+      return [makeTask()];
     };
 
     const controller = new AbortController();
     const done = ctx.core.startWatcher(controller.signal);
-    await projectsCalled;
+    await tasksCalled;
     controller.abort();
-    releaseProjects();
+    releaseTasks();
     await done;
 
     expect(ctx.spawnCalls).toHaveLength(0);
@@ -4245,6 +4658,101 @@ describe("getBoard", () => {
 
       it("rejects the request", () => {
         expect(error?.message).toContain("Project not found");
+      });
+    });
+  });
+
+  describe("scoped and bounded run history", () => {
+    describe("with runs for multiple projects and tasks", () => {
+      let ctx: CoreTestContext;
+      let board: BoardResult;
+      let statements: string[];
+
+      beforeEach(async () => {
+        ctx = await setup({
+          bbProjects: [makeBbProject(), makeBbProject({ id: "proj_2", name: "Other" })],
+          projects: [
+            makeProject(),
+            makeProject({
+              id: "tp_2",
+              name: "Other",
+              prefix: "OTH",
+              linkedBbProjectId: "proj_2",
+            }),
+          ],
+          tasks: [
+            makeTask({ id: "t1", status: "todo", position: 1 }),
+            makeTask({ id: "t2", number: 2, key: "TFT-2", status: "todo", position: 2 }),
+            makeTask({
+              id: "t3",
+              projectId: "tp_2",
+              number: 1,
+              key: "OTH-1",
+              status: "todo",
+            }),
+          ],
+        });
+        await ctx.core.reconcile();
+        makeStoredRun(ctx, ctx.tasks.find((task) => task.id === "t1")!, 1, 100);
+        makeStoredRun(ctx, ctx.tasks.find((task) => task.id === "t2")!, 2, 101);
+        makeStoredRun(ctx, ctx.tasks.find((task) => task.id === "t3")!, 3, 102);
+        const capture = captureSqliteStatements(ctx);
+        try {
+          board = await ctx.core.getBoard({ projectId: "proj_1" });
+          statements = [...capture.statements];
+        } finally {
+          capture.restore();
+        }
+      });
+
+      it("returns runs only for tasks on the selected board", () => {
+        expect(board.tasks.map((task) => task.id)).toEqual(["t1", "t2"]);
+        expect(board.tasks.flatMap((task) => task.runs.map((run) => run.triggerName))).toEqual([
+          "Run 1",
+          "Run 2",
+        ]);
+      });
+
+      it("queries runs only for the visible task ids", () => {
+        const runQueries = statements.filter((sql) => /from runs/i.test(sql));
+        expect(runQueries).toHaveLength(1);
+        expect(runQueries[0]).toMatch(/where task_id in/i);
+      });
+    });
+
+    describe("with more runs than the board history limit", () => {
+      let board: BoardResult;
+
+      beforeEach(async () => {
+        const ctx = await setup({ tasks: [makeTask({ id: "t1", status: "todo" })] });
+        await ctx.core.reconcile();
+        const task = ctx.tasks[0]!;
+        for (let index = 1; index <= 25; index += 1) {
+          makeStoredRun(ctx, task, index, index);
+        }
+        board = await ctx.core.getBoard({ projectId: "proj_1" });
+      });
+
+      it("returns the newest runs for each task", () => {
+        expect(board.tasks[0]?.runs.map((run) => run.triggerName)).toEqual(
+          Array.from({ length: 20 }, (_, index) => `Run ${index + 6}`),
+        );
+      });
+    });
+
+    describe("with no visible tasks", () => {
+      it("does not query runs", async () => {
+        const ctx = await setup({ tasks: [makeTask({ id: "t1", status: "done" })] });
+        await ctx.core.reconcile();
+        makeStoredRun(ctx, ctx.tasks[0]!, 1, 100);
+        const capture = captureSqliteStatements(ctx);
+        try {
+          const board = await ctx.core.getBoard({ projectId: "proj_1", showArchived: true });
+          expect(board.tasks).toEqual([]);
+          expect(capture.statements.filter((sql) => /from runs/i.test(sql))).toEqual([]);
+        } finally {
+          capture.restore();
+        }
       });
     });
   });

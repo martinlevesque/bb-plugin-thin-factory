@@ -30,6 +30,17 @@ export interface TaskStateRow {
   updatedAt: number;
 }
 
+export interface TaskStateInput {
+  id: string;
+  projectId: string;
+  status: TaskStatus;
+}
+
+export interface TaskStateSyncResult {
+  entryIds: Map<string, string>;
+  statusSince: Map<string, number>;
+}
+
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS task_state (
     task_id TEXT PRIMARY KEY,
@@ -131,7 +142,7 @@ export interface RunClaim {
   leaseUntil: number;
 }
 
-interface RunRow {
+interface BoardRunRow {
   id: string;
   task_id: string;
   task_key: string;
@@ -143,6 +154,9 @@ interface RunRow {
   state: RunState;
   error: string | null;
   created_at: number;
+}
+
+interface RunRow extends BoardRunRow {
   idempotency_key: string | null;
   launch_json: string | null;
   attempt_count: number;
@@ -164,10 +178,11 @@ export interface CreatePendingRunArgs {
 
 export interface TaskStore {
   loadTaskStates(): Map<string, TaskStateRow>;
-  replaceTaskStates(
-    tasks: ReadonlyArray<{ id: string; projectId: string; status: TaskStatus }>,
+  syncTaskStates(
+    tasks: readonly TaskStateInput[],
+    previousStates: ReadonlyMap<string, TaskStateRow>,
     now: number,
-  ): Map<string, string>;
+  ): TaskStateSyncResult;
   upsertTaskState(
     task: { id: string; projectId: string; status: TaskStatus },
     now: number,
@@ -181,6 +196,7 @@ export interface TaskStore {
   createPendingRun(input: CreatePendingRunArgs): StoredRun;
   getRun(runId: string): StoredRun | null;
   listRuns(): BoardRun[];
+  listRunsForTasks(taskIds: readonly string[], perTaskLimit: number): BoardRun[];
   listRecoverableRuns(now: number): StoredRun[];
   beginRunAttempt(runId: string, now: number, leaseUntil: number): StoredRun | null;
   markSpawnAttempted(runId: string, claim: RunClaim): void;
@@ -202,14 +218,54 @@ export interface TaskStore {
   listArchivedTaskIds(): Set<string>;
   getTaskType(taskId: string): TaskType | null;
   setTaskType(taskId: string, taskType: TaskType): void;
-  loadTaskTypes(): Map<string, TaskType>;
+  loadTaskTypes(taskIds?: readonly string[]): Map<string, TaskType>;
   getTaskPromptMentions(taskId: string): PromptMention[];
+  loadTaskPromptMentions(taskIds: readonly string[]): Map<string, PromptMention[]>;
   setTaskPromptMentions(taskId: string, mentions: readonly PromptMention[]): void;
 }
 
-const RUN_SELECT = `SELECT id, task_id, task_key, task_title, task_status, trigger_id, trigger_name,
-  thread_id, state, error, created_at, idempotency_key, launch_json, attempt_count,
-  next_attempt_at, updated_at, spawn_attempted, spawn_uncertain FROM runs`;
+const BOARD_RUN_COLUMN_LIST = [
+  "id",
+  "task_id",
+  "task_key",
+  "task_title",
+  "task_status",
+  "trigger_id",
+  "trigger_name",
+  "thread_id",
+  "state",
+  "error",
+  "created_at",
+] as const;
+const BOARD_RUN_COLUMNS = BOARD_RUN_COLUMN_LIST.join(", ");
+const QUALIFIED_BOARD_RUN_COLUMNS = BOARD_RUN_COLUMN_LIST.map((column) => `r.${column}`).join(
+  ", ",
+);
+const RUN_COLUMNS = `${BOARD_RUN_COLUMNS}, idempotency_key, launch_json, attempt_count,
+  next_attempt_at, updated_at, spawn_attempted, spawn_uncertain`;
+const RUN_SELECT = `SELECT ${RUN_COLUMNS} FROM runs`;
+const TASK_ID_CHUNK_SIZE = 500;
+
+function taskIdChunks(
+  taskIds: readonly string[],
+): Array<{ ids: string[]; placeholders: string }> {
+  const unique = [...new Set(taskIds)];
+  const result: Array<{ ids: string[]; placeholders: string }> = [];
+  for (let index = 0; index < unique.length; index += TASK_ID_CHUNK_SIZE) {
+    const ids = unique.slice(index, index + TASK_ID_CHUNK_SIZE);
+    result.push({ ids, placeholders: ids.map(() => "?").join(", ") });
+  }
+  return result;
+}
+
+function parseStoredMentions(value: string): PromptMention[] {
+  try {
+    const parsed = promptMentionSchema.array().safeParse(JSON.parse(value));
+    return parsed.success ? parsed.data.filter((mention) => mention.start < mention.end) : [];
+  } catch {
+    return [];
+  }
+}
 
 export function toBoardRun(run: StoredRun): BoardRun {
   return {
@@ -224,6 +280,22 @@ export function toBoardRun(run: StoredRun): BoardRun {
     state: run.state,
     error: run.error,
     createdAt: run.createdAt,
+  };
+}
+
+function boardRunFromRow(row: BoardRunRow): BoardRun {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    taskKey: row.task_key,
+    taskTitle: row.task_title,
+    taskStatus: row.task_status,
+    triggerId: row.trigger_id,
+    triggerName: row.trigger_name,
+    threadId: row.thread_id,
+    state: row.state,
+    error: row.error,
+    createdAt: row.created_at,
   };
 }
 
@@ -326,41 +398,58 @@ function createStore(db: Db): TaskStore {
       }
       return states;
     },
-    replaceTaskStates(tasks, now) {
+    syncTaskStates(tasks, previousStates, now) {
       const entryIds = new Map<string, string>();
-      const replace = db.transaction(() => {
-        const previousRows = db
-          .prepare(
-            "SELECT task_id, status, status_since, status_entry_id FROM task_state",
-          )
-          .all() as Array<{
-          task_id: string;
-          status: TaskStatus;
-          status_since: number;
-          status_entry_id: string | null;
-        }>;
-        const previousStates = new Map(previousRows.map((row) => [row.task_id, row]));
-        db.prepare("DELETE FROM task_state").run();
-        const insert = db.prepare(
-          `INSERT INTO task_state (
-            task_id, project_id, status, status_since, status_entry_id, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
-        );
-        for (const task of tasks) {
-          const previous = previousStates.get(task.id);
-          const unchanged = previous?.status === task.status;
-          const statusSince =
-            unchanged && previous.status_since > 0 ? previous.status_since : now;
-          const statusEntryId =
-            unchanged && previous.status_entry_id !== null
-              ? previous.status_entry_id
-              : randomUUID();
+      const statusSince = new Map<string, number>();
+      const insert = db.prepare(
+        `INSERT INTO task_state (
+          task_id, project_id, status, status_since, status_entry_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const update = db.prepare(
+        `UPDATE task_state SET
+          project_id = ?,
+          status = ?,
+          status_since = ?,
+          status_entry_id = ?,
+          updated_at = ?
+        WHERE task_id = ?`,
+      );
+      const remove = db.prepare("DELETE FROM task_state WHERE task_id = ?");
+      const seen = new Set<string>();
+      for (const task of tasks) {
+        seen.add(task.id);
+        const previous = previousStates.get(task.id);
+        if (previous === undefined) {
+          const statusEntryId = randomUUID();
+          insert.run(task.id, task.projectId, task.status, now, statusEntryId, now);
           entryIds.set(task.id, statusEntryId);
-          insert.run(task.id, task.projectId, task.status, statusSince, statusEntryId, now);
+          statusSince.set(task.id, now);
+          continue;
         }
-      });
-      replace();
-      return entryIds;
+        const statusUnchanged = previous.status === task.status;
+        const nextStatusSince =
+          statusUnchanged && previous.statusSince > 0 ? previous.statusSince : now;
+        const statusEntryId =
+          statusUnchanged && previous.statusEntryId !== null
+            ? previous.statusEntryId
+            : randomUUID();
+        entryIds.set(task.id, statusEntryId);
+        statusSince.set(task.id, nextStatusSince);
+        const needsUpdate =
+          !statusUnchanged ||
+          previous.projectId !== task.projectId ||
+          previous.statusSince <= 0 ||
+          previous.statusEntryId === null;
+        if (needsUpdate) {
+          update.run(task.projectId, task.status, nextStatusSince, statusEntryId, now, task.id);
+        }
+      }
+      for (const taskId of previousStates.keys()) {
+        if (seen.has(taskId)) continue;
+        remove.run(taskId);
+      }
+      return { entryIds, statusSince };
     },
     upsertTaskState(task, now) {
       const proposedEntryId = randomUUID();
@@ -452,6 +541,30 @@ function createStore(db: Db): TaskStore {
     listRuns() {
       const rows = db.prepare(`${RUN_SELECT} ORDER BY created_at ASC, rowid ASC`).all() as RunRow[];
       return rows.map((row) => toBoardRun(storedRun(row)));
+    },
+    listRunsForTasks(taskIds, perTaskLimit) {
+      const limit = Math.floor(perTaskLimit);
+      if (limit <= 0) return [];
+      const rows: BoardRunRow[] = [];
+      for (const { ids, placeholders } of taskIdChunks(taskIds)) {
+        const chunkRows = db
+          .prepare(
+            `SELECT ${QUALIFIED_BOARD_RUN_COLUMNS}
+            FROM runs r
+            JOIN (
+              SELECT id, ROW_NUMBER() OVER (
+                PARTITION BY task_id ORDER BY created_at DESC, rowid DESC
+              ) AS run_rank
+              FROM runs
+              WHERE task_id IN (${placeholders})
+            ) ranked ON ranked.id = r.id
+            WHERE ranked.run_rank <= ?
+            ORDER BY r.created_at ASC, r.rowid ASC`,
+          )
+          .all(...ids, limit) as BoardRunRow[];
+        rows.push(...chunkRows);
+      }
+      return rows.map(boardRunFromRow);
     },
     listRecoverableRuns(now) {
       const rows = db
@@ -583,14 +696,27 @@ function createStore(db: Db): TaskStore {
         ON CONFLICT(task_id) DO UPDATE SET task_type = excluded.task_type`,
       ).run(taskId, taskType);
     },
-    loadTaskTypes() {
-      const rows = db.prepare("SELECT task_id, task_type FROM task_types").all() as Array<{
-        task_id: string;
-        task_type: string;
-      }>;
+    loadTaskTypes(taskIds) {
       const types = new Map<string, TaskType>();
-      for (const row of rows) {
-        if (isTaskType(row.task_type)) types.set(row.task_id, row.task_type);
+      if (taskIds === undefined) {
+        const rows = db.prepare("SELECT task_id, task_type FROM task_types").all() as Array<{
+          task_id: string;
+          task_type: string;
+        }>;
+        for (const row of rows) {
+          if (isTaskType(row.task_type)) types.set(row.task_id, row.task_type);
+        }
+        return types;
+      }
+      for (const { ids, placeholders } of taskIdChunks(taskIds)) {
+        const rows = db
+          .prepare(
+            `SELECT task_id, task_type FROM task_types WHERE task_id IN (${placeholders})`,
+          )
+          .all(...ids) as Array<{ task_id: string; task_type: string }>;
+        for (const row of rows) {
+          if (isTaskType(row.task_type)) types.set(row.task_id, row.task_type);
+        }
       }
       return types;
     },
@@ -599,12 +725,21 @@ function createStore(db: Db): TaskStore {
         .prepare("SELECT mentions_json FROM task_prompt_mentions WHERE task_id = ?")
         .get(taskId) as { mentions_json: string } | undefined;
       if (row === undefined) return [];
-      try {
-        const parsed = promptMentionSchema.array().safeParse(JSON.parse(row.mentions_json));
-        return parsed.success ? parsed.data.filter((mention) => mention.start < mention.end) : [];
-      } catch {
-        return [];
+      return parseStoredMentions(row.mentions_json);
+    },
+    loadTaskPromptMentions(taskIds) {
+      const mentionsByTask = new Map<string, PromptMention[]>();
+      for (const { ids, placeholders } of taskIdChunks(taskIds)) {
+        const rows = db
+          .prepare(
+            `SELECT task_id, mentions_json FROM task_prompt_mentions WHERE task_id IN (${placeholders})`,
+          )
+          .all(...ids) as Array<{ task_id: string; mentions_json: string }>;
+        for (const row of rows) {
+          mentionsByTask.set(row.task_id, parseStoredMentions(row.mentions_json));
+        }
       }
+      return mentionsByTask;
     },
     setTaskPromptMentions(taskId, mentions) {
       db.prepare(
