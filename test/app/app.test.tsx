@@ -1786,7 +1786,20 @@ describe("Thin Factory page", () => {
         expect(card.contains(dialog)).toBe(false);
         expect(overlay.parentElement).toBe(document.body);
         expect(overlay.getAttribute("data-modal-overlay")).toBe("true");
-        expect(overlay.className).toContain("z-[100]");
+      });
+
+      it("scopes the portalled overlay to the plugin", () => {
+        const overlay = dialog.parentElement!;
+
+        expect(overlay.hasAttribute("data-bb-portaled-overlay")).toBe(true);
+        expect(overlay.hasAttribute("data-bb-plugin-root")).toBe(true);
+        expect(overlay.getAttribute("data-bb-plugin")).toBe("test-plugin");
+      });
+
+      it("stacks the overlay below host popovers so the model picker menu stays visible", () => {
+        const overlay = dialog.parentElement!;
+
+        expect(overlay.className).toContain("z-[48]");
       });
 
       it("disables submission while the prompt is empty", () => {
