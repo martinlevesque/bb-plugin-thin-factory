@@ -18,6 +18,7 @@ import {
   threadDefaultsSchema,
   triggerSchema,
 } from "./contract";
+import { ThinFactoryError } from "./errors";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -359,7 +360,7 @@ function createStore(db: Db): TaskStore {
 
   function requireRun(runId: string): StoredRun {
     const run = getRun(runId);
-    if (run === null) throw new Error(`Run not found: ${runId}`);
+    if (run === null) throw new ThinFactoryError("run_not_found", `Run not found: ${runId}`);
     return run;
   }
 

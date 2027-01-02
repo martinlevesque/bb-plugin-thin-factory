@@ -25,7 +25,9 @@ import {
   type PromptDraft,
   type PromptMention,
   type QuickAddAttachment,
+  type RunState,
   type SkillOption,
+  type TaskDetail,
   type TaskStatus,
   type TaskSummary,
   type TaskType,
@@ -41,6 +43,7 @@ import {
   taskTitleFromPrompt,
 } from "../shared/prompt";
 import { errorMessage } from "../shared/util";
+import { ThinFactoryError } from "./errors";
 import {
   openStore,
   toBoardRun,
@@ -204,6 +207,20 @@ export interface UnarchiveTaskArgs {
   taskId: string;
 }
 
+export interface ListTasksArgs {
+  projectId: string;
+  statuses?: readonly TaskStatus[];
+  taskTypes?: readonly TaskType[];
+  archived?: boolean;
+  limit?: number;
+}
+
+export interface ListRunsArgs {
+  taskId?: string;
+  states?: readonly RunState[];
+  limit?: number;
+}
+
 export interface ReconcileResult {
   seeded: boolean;
   transitions: number;
@@ -228,6 +245,13 @@ export interface ThinFactoryCore {
   setTaskType(input: SetTaskTypeArgs): Promise<TaskSummary>;
   unarchiveTask(input: UnarchiveTaskArgs): Promise<TaskSummary>;
   getBoard(input: BoardGetArgs): Promise<BoardData>;
+  listProjects(): Promise<BoardProject[]>;
+  resolveProject(ref: string): Promise<BoardProject>;
+  resolveTask(ref: string): Promise<TasksTask>;
+  getTaskDetail(taskId: string): Promise<TaskDetail>;
+  listTasks(input: ListTasksArgs): Promise<TaskDetail[]>;
+  listRuns(input?: ListRunsArgs): Promise<BoardRun[]>;
+  getRun(runId: string): Promise<BoardRun | null>;
   getConfig(): Promise<ThinFactoryConfig>;
   saveConfig(config: ThinFactoryConfig): Promise<ThinFactoryConfig>;
   listSkills(): Promise<{ skills: SkillOption[] }>;
@@ -284,7 +308,12 @@ function summarizeTask(
 }
 
 function requireTaskType(value: unknown): TaskType {
-  if (!isTaskType(value)) throw new Error("Task type must be a concrete task type.");
+  if (!isTaskType(value)) {
+    throw new ThinFactoryError(
+      "invalid_value",
+      "Task type must be a concrete task type.",
+    );
+  }
   return value;
 }
 
@@ -326,6 +355,10 @@ function duplicateTrackerMessage(trackers: readonly TasksProject[]): string {
   return multipleLinkedTasksProjectsMessage(trackers.map(trackerDisplayName));
 }
 
+function trackerConflictError(trackers: readonly TasksProject[]): ThinFactoryError {
+  return new ThinFactoryError("project_tracker_conflict", duplicateTrackerMessage(trackers));
+}
+
 function buildBoardProjects(
   bbProjectList: readonly BbProjectSummary[],
   projectList: readonly TasksProject[],
@@ -353,7 +386,10 @@ async function selectBoardProjectId(args: {
 }): Promise<string | null> {
   if (args.input.projectId !== null) {
     if (!args.projects.some((project) => project.id === args.input.projectId)) {
-      throw new Error(`Project not found: ${args.input.projectId}`);
+      throw new ThinFactoryError(
+        "project_not_found",
+        `Project not found: ${args.input.projectId}`,
+      );
     }
     await args.rememberUsedProject(args.input.projectId);
     return args.input.projectId;
@@ -404,6 +440,40 @@ function toBoardTask(args: {
   };
 }
 
+function toTaskDetail(args: {
+  task: TasksTask;
+  projectId: string | null;
+  taskType: TaskType;
+  mentions: readonly PromptMention[];
+  runs: BoardRun[];
+  archived: boolean;
+}): TaskDetail {
+  const promptText = args.task.description.trim() || args.task.title;
+  return {
+    id: args.task.id,
+    projectId: args.projectId,
+    tasksProjectId: args.task.projectId,
+    key: args.task.key,
+    title: args.task.title,
+    prompt: {
+      text: promptText,
+      mentions: reconcilePromptMentions(promptText, args.mentions),
+    },
+    status: args.task.status,
+    taskType: args.taskType,
+    archived: args.archived,
+    createdAt: args.task.createdAt,
+    updatedAt: args.task.updatedAt,
+    runs: args.runs,
+  };
+}
+
+function clampLimit(value: number | undefined, fallback: number, min: number, max: number): number {
+  const resolved = value ?? fallback;
+  if (!Number.isFinite(resolved)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(resolved)));
+}
+
 function linkedBbProjectForTask(
   task: TasksTask,
   projectList: readonly TasksProject[],
@@ -432,12 +502,17 @@ async function requireRunProject(
   const project = projectList.find((entry) => entry.id === task.projectId);
   const linkedBbProjectId = project?.linkedBbProjectId ?? null;
   if (linkedBbProjectId === null) {
-    throw new Error("The task's Tasks project is not linked to a BB project.");
+    throw new ThinFactoryError(
+      "project_not_linked",
+      "The task's Tasks project is not linked to a BB project.",
+    );
   }
   const bbProject = bbProjectList.find((entry) => entry.id === linkedBbProjectId);
-  if (bbProject === undefined) throw new Error(`Project not found: ${linkedBbProjectId}`);
+  if (bbProject === undefined) {
+    throw new ThinFactoryError("project_not_found", `Project not found: ${linkedBbProjectId}`);
+  }
   const linkedTrackers = groupTrackersByBbProject(projectList).get(bbProject.id) ?? [];
-  if (linkedTrackers.length > 1) throw new Error(duplicateTrackerMessage(linkedTrackers));
+  if (linkedTrackers.length > 1) throw trackerConflictError(linkedTrackers);
   return bbProject;
 }
 
@@ -661,19 +736,27 @@ function prepareQuickAdd(
   config: ThinFactoryConfig,
 ): { taskType: TaskType; selected: Trigger[]; title: string } {
   if (!config.enabledStatuses.includes(input.status)) {
-    throw new Error("That status is not enabled in Thin Factory settings.");
+    throw new ThinFactoryError(
+      "status_disabled",
+      "That status is not enabled in Thin Factory settings.",
+    );
   }
   const taskType = requireTaskType(input.taskType ?? DEFAULT_TASK_TYPE);
   const triggers = triggersForTaskType(config.triggers[input.status], taskType);
   const requestedIds = new Set(input.triggerIds);
   for (const triggerId of requestedIds) {
     if (!triggers.some((trigger) => trigger.id === triggerId)) {
-      throw new Error("One of the selected triggers is no longer configured. Refresh and try again.");
+      throw new ThinFactoryError(
+        "trigger_not_found",
+        "One of the selected triggers is no longer configured. Refresh and try again.",
+      );
     }
   }
   const selected = triggers.filter((trigger) => requestedIds.has(trigger.id));
   const title = taskTitleFromPrompt(prompt.text);
-  if (title === null) throw new Error("Write a task prompt first.");
+  if (title === null) {
+    throw new ThinFactoryError("invalid_prompt", "Write a task prompt first.");
+  }
   if (
     selected.length > 0 &&
     !selected.every((trigger) =>
@@ -682,7 +765,10 @@ function prepareQuickAdd(
       ),
     )
   ) {
-    throw new Error("Choose a default provider and model in Settings before starting threads.");
+    throw new ThinFactoryError(
+      "defaults_not_ready",
+      "Choose a default provider and model in Settings before starting threads.",
+    );
   }
   return { taskType, selected, title };
 }
@@ -857,6 +943,163 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     return parsed;
   }
 
+  async function loadProjects(): Promise<BoardProject[]> {
+    const [bbProjectList, projectList] = await Promise.all([
+      listActiveBbProjects(bb),
+      tasks.listProjects(),
+    ]);
+    return buildBoardProjects(bbProjectList, projectList);
+  }
+
+  const listProjects = () => runExclusive(async (): Promise<BoardProject[]> => loadProjects());
+
+  const resolveProject = (ref: string) =>
+    runExclusive(async (): Promise<BoardProject> => {
+      const trimmed = ref.trim();
+      const projects = await loadProjects();
+      const byId = projects.find((project) => project.id === trimmed);
+      if (byId !== undefined) return byId;
+      const lower = trimmed.toLowerCase();
+      const matches = projects.filter(
+        (project) =>
+          project.name.toLowerCase() === lower ||
+          (project.prefix !== null && project.prefix.toLowerCase() === lower),
+      );
+      if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) {
+        throw new ThinFactoryError(
+          "project_ambiguous",
+          `Multiple projects match "${trimmed}": ${matches
+            .map((project) => `${project.name} (${project.id})`)
+            .join(", ")}. Use the project id.`,
+        );
+      }
+      throw new ThinFactoryError("project_not_found", `Project not found: ${trimmed}`);
+    });
+
+  const resolveTask = (ref: string) =>
+    runExclusive(async (): Promise<TasksTask> => {
+      const trimmed = ref.trim();
+      if (trimmed === "") {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${ref}`);
+      }
+      let direct: TasksTask | null = null;
+      try {
+        direct = await tasks.getTask(trimmed);
+      } catch {
+        direct = null;
+      }
+      if (direct !== null) return direct;
+      const taskList = await tasks.listAllTasks();
+      const lower = trimmed.toLowerCase();
+      const matches = taskList.filter(
+        (task) => task.id === trimmed || task.key.toLowerCase() === lower,
+      );
+      if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) {
+        throw new ThinFactoryError(
+          "task_ambiguous",
+          `Multiple tasks match "${trimmed}": ${matches
+            .map((task) => `${task.key} (${task.id})`)
+            .join(", ")}. Use the task id.`,
+        );
+      }
+      throw new ThinFactoryError("task_not_found", `Task not found: ${trimmed}`);
+    });
+
+  const getTaskDetail = (taskId: string) =>
+    runExclusive(async (): Promise<TaskDetail> => {
+      const task = await tasks.getTask(taskId);
+      if (task === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${taskId}`);
+      }
+      const projectList = await tasks.listProjects();
+      const linkedBbProjectId = linkedBbProjectForTask(
+        task,
+        projectList,
+        groupTrackersByBbProject(projectList),
+      );
+      return toTaskDetail({
+        task,
+        projectId: linkedBbProjectId,
+        taskType: store.getTaskType(task.id) ?? DEFAULT_TASK_TYPE,
+        mentions: store.getTaskPromptMentions(task.id),
+        runs: store.listRunsForTasks([task.id], BOARD_RUNS_PER_TASK_LIMIT),
+        archived: store.listArchivedTaskIds().has(task.id),
+      });
+    });
+
+  const listTasks = (input: ListTasksArgs) =>
+    runExclusive(async (): Promise<TaskDetail[]> => {
+      const limit = clampLimit(input.limit, 100, 1, 500);
+      const projectList = await tasks.listProjects();
+      const linkedTrackers = groupTrackersByBbProject(projectList).get(input.projectId) ?? [];
+      if (linkedTrackers.length > 1) throw trackerConflictError(linkedTrackers);
+      const tracker = linkedTrackers[0];
+      if (tracker === undefined) return [];
+      const taskList = await tasks.listAllTasks(tracker.id);
+      if (taskList.length === 0) return [];
+      const archivedTaskIds = store.listArchivedTaskIds();
+      const statuses =
+        input.statuses === undefined || input.statuses.length === 0
+          ? null
+          : new Set(input.statuses);
+      const taskTypes =
+        input.taskTypes === undefined || input.taskTypes.length === 0
+          ? null
+          : new Set(input.taskTypes);
+      const taskTypeById = store.loadTaskTypes(taskList.map((task) => task.id));
+      const wantArchived = input.archived === true;
+      const filtered = taskList.filter((task) => {
+        if (archivedTaskIds.has(task.id) !== wantArchived) return false;
+        if (statuses !== null && !statuses.has(task.status)) return false;
+        if (taskTypes !== null) {
+          const taskType = taskTypeById.get(task.id) ?? DEFAULT_TASK_TYPE;
+          if (!taskTypes.has(taskType)) return false;
+        }
+        return true;
+      });
+      const page = filtered.slice(0, limit);
+      if (page.length === 0) return [];
+      const pageIds = page.map((task) => task.id);
+      const mentionsByTask = store.loadTaskPromptMentions(pageIds);
+      const runsByTask = groupRunsByTask(store.listRunsForTasks(pageIds, 1));
+      return page.map((task) =>
+        toTaskDetail({
+          task,
+          projectId: input.projectId,
+          taskType: taskTypeById.get(task.id) ?? DEFAULT_TASK_TYPE,
+          mentions: mentionsByTask.get(task.id) ?? [],
+          runs: runsByTask.get(task.id) ?? [],
+          archived: wantArchived,
+        }),
+      );
+    });
+
+  const listRuns = (input: ListRunsArgs = {}) =>
+    runExclusive(async (): Promise<BoardRun[]> => {
+      const limit = clampLimit(input.limit, 50, 1, 200);
+      const states =
+        input.states === undefined || input.states.length === 0
+          ? null
+          : new Set(input.states);
+      return store
+        .listRuns()
+        .reverse()
+        .filter(
+          (run) =>
+            (input.taskId === undefined || run.taskId === input.taskId) &&
+            (states === null || states.has(run.state)),
+        )
+        .slice(0, limit);
+    });
+
+  const getRun = (runId: string) =>
+    runExclusive(async (): Promise<BoardRun | null> => {
+      const stored = store.getRun(runId);
+      return stored === null ? null : toBoardRun(stored);
+    });
+
   function seedReconcile(args: {
     taskList: readonly TasksTask[];
     signature: string;
@@ -985,13 +1228,14 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
       const bbProjectList = await listActiveBbProjects(bb);
       const bbProject = bbProjectList.find((entry) => entry.id === input.projectId);
       if (bbProject === undefined) {
-        throw new Error(`Project not found: ${input.projectId}`);
+        throw new ThinFactoryError(
+          "project_not_found",
+          `Project not found: ${input.projectId}`,
+        );
       }
       const projectList = await tasks.listProjects();
       const linkedTrackers = groupTrackersByBbProject(projectList).get(bbProject.id) ?? [];
-      if (linkedTrackers.length > 1) {
-        throw new Error(duplicateTrackerMessage(linkedTrackers));
-      }
+      if (linkedTrackers.length > 1) throw trackerConflictError(linkedTrackers);
       const project = linkedTrackers[0] ?? null;
       const config = await readConfig();
       const { taskType, selected, title } = prepareQuickAdd(input, prompt, config);
@@ -1038,17 +1282,25 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   const runTask = (input: RunTaskArgs) =>
     runExclusive(async (): Promise<MutationResult> => {
-      if (input.prompt.text.trim() === "") throw new Error("Write a run prompt first.");
+      if (input.prompt.text.trim() === "") {
+        throw new ThinFactoryError("invalid_prompt", "Write a run prompt first.");
+      }
       const current = await tasks.getTask(input.taskId);
-      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (current === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${input.taskId}`);
+      }
       if (store.listArchivedTaskIds().has(current.id)) {
-        throw new Error("Unarchive the task before starting a run.");
+        throw new ThinFactoryError(
+          "task_archived",
+          "Unarchive the task before starting a run.",
+        );
       }
 
       const config = await readConfig();
       const defaults = resolveThreadDefaults(config.defaults, input.model);
       if (!isDefaultsReady(defaults)) {
-        throw new Error(
+        throw new ThinFactoryError(
+          "defaults_not_ready",
           "Choose a default provider and model in Settings before starting threads.",
         );
       }
@@ -1072,13 +1324,19 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const retryRun = (input: RetryRunArgs) =>
     runExclusive(async (): Promise<BoardRun> => {
       const stored = store.getRun(input.runId);
-      if (stored === null) throw new Error(`Run not found: ${input.runId}`);
+      if (stored === null) {
+        throw new ThinFactoryError("run_not_found", `Run not found: ${input.runId}`);
+      }
       if (stored.state === "done") return toBoardRun(stored);
       if (store.listArchivedTaskIds().has(stored.taskId)) {
-        throw new Error("Unarchive the task before retrying a run.");
+        throw new ThinFactoryError(
+          "task_archived",
+          "Unarchive the task before retrying a run.",
+        );
       }
       if (stored.launch === null) {
-        throw new Error(
+        throw new ThinFactoryError(
+          "run_not_retryable",
           "This run cannot be retried because its launch details were not saved. Start a new run instead.",
         );
       }
@@ -1102,7 +1360,9 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     runExclusive(async (): Promise<MutationResult> => {
       const config = await readConfig();
       const current = await tasks.getTask(input.taskId);
-      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (current === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${input.taskId}`);
+      }
       const archived = store.listArchivedTaskIds().has(current.id);
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       const previousState = store.loadTaskStates().get(current.id);
@@ -1150,13 +1410,17 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     runExclusive(async (): Promise<TaskSummary> => {
       const text = input.prompt.text.trim();
       const title = taskTitleFromPrompt(text);
-      if (title === null) throw new Error("Write a task prompt first.");
+      if (title === null) {
+        throw new ThinFactoryError("invalid_prompt", "Write a task prompt first.");
+      }
       const prompt = {
         text,
         mentions: reconcilePromptMentions(text, input.prompt.mentions),
       };
       const current = await tasks.getTask(input.taskId);
-      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (current === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${input.taskId}`);
+      }
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       const currentText = current.description.trim() || current.title;
       const currentPrompt = {
@@ -1190,7 +1454,9 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     runExclusive(async (): Promise<TaskSummary> => {
       const taskType = requireTaskType(input.taskType);
       const current = await tasks.getTask(input.taskId);
-      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (current === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${input.taskId}`);
+      }
       const previousTaskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       if (previousTaskType === taskType) {
         return summarizeTask(current, taskType);
@@ -1204,7 +1470,9 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
   const unarchiveTask = (input: UnarchiveTaskArgs) =>
     runExclusive(async (): Promise<TaskSummary> => {
       const current = await tasks.getTask(input.taskId);
-      if (current === null) throw new Error(`Task not found: ${input.taskId}`);
+      if (current === null) {
+        throw new ThinFactoryError("task_not_found", `Task not found: ${input.taskId}`);
+      }
       const taskType = store.getTaskType(current.id) ?? DEFAULT_TASK_TYPE;
       if (!store.listArchivedTaskIds().has(current.id)) {
         return summarizeTask(current, taskType);
@@ -1257,11 +1525,7 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
 
   const getBoard = (input: BoardGetArgs) =>
     runExclusive(async (): Promise<BoardData> => {
-      const [bbProjectList, projectList] = await Promise.all([
-        listActiveBbProjects(bb),
-        tasks.listProjects(),
-      ]);
-      const projects = buildBoardProjects(bbProjectList, projectList);
+      const projects = await loadProjects();
       const selectedProjectId = await selectBoardProjectId({
         input,
         projects,
@@ -1364,6 +1628,13 @@ export function createCore(bb: BbPluginApi, options: CoreOptions = {}): ThinFact
     setTaskType,
     unarchiveTask,
     getBoard,
+    listProjects,
+    resolveProject,
+    resolveTask,
+    getTaskDetail,
+    listTasks,
+    listRuns,
+    getRun,
     getConfig,
     saveConfig,
     listSkills,

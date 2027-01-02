@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TaskStatus } from "../shared/model";
 import { errorMessage } from "../shared/util";
+import { ThinFactoryError } from "./errors";
 
 export const TASKS_UNAVAILABLE_MESSAGE =
   "The Tasks plugin must be installed and enabled to use Thin Factory.";
@@ -95,7 +96,7 @@ function translateTasksError(cause: unknown): Error {
       ? (cause as { code?: unknown; serverCode?: unknown })
       : {};
   if (record.code === "plugin_not_found" || record.code === "plugin_not_running") {
-    return new Error(TASKS_UNAVAILABLE_MESSAGE);
+    return new ThinFactoryError("tasks_unavailable", TASKS_UNAVAILABLE_MESSAGE);
   }
   const message = errorMessage(cause);
   if (
@@ -104,7 +105,7 @@ function translateTasksError(cause: unknown): Error {
       message,
     )
   ) {
-    return new Error(TASKS_UNAVAILABLE_MESSAGE);
+    return new ThinFactoryError("tasks_unavailable", TASKS_UNAVAILABLE_MESSAGE);
   }
   return cause instanceof Error ? cause : new Error(message);
 }

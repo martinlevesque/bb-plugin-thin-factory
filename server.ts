@@ -1,9 +1,11 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { registerThinFactoryCli } from "./server/cli";
 import { rpcContract } from "./server/contract";
 import { createCore } from "./server/core";
 
 export default async function plugin(bb: BbPluginApi) {
   const core = createCore(bb);
+  registerThinFactoryCli(bb, core);
 
   bb.rpc.register(rpcContract, {
     config_get: async () => ({ config: await core.getConfig() }),
