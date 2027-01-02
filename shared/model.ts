@@ -193,6 +193,21 @@ export interface BoardData {
   tasks: BoardTask[];
 }
 
+export interface TaskDetail {
+  id: string;
+  projectId: string | null;
+  tasksProjectId: string;
+  key: string;
+  title: string;
+  prompt: PromptDraft;
+  status: TaskStatus;
+  taskType: TaskType;
+  archived: boolean;
+  createdAt: string;
+  updatedAt: string;
+  runs: BoardRun[];
+}
+
 export interface TaskSummary {
   id: string;
   key: string;
